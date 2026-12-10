@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -39,7 +41,9 @@ type serverConfig struct {
 }
 
 // Option configures HTTP server settings and timeout budgets for NewHTTPServer,
-// Run, and RunContext. A nil Option is ignored.
+// Run, and RunContext. Nil options are ignored. The last valid option for a
+// setting wins, but an invalid option fails configuration immediately. Overflow
+// of the derived WriteTimeout is checked against the final timeout values.
 type Option func(*serverConfig) error
 
 // defaultConfig returns a serverConfig populated with the package default server
@@ -57,15 +61,25 @@ func defaultConfig() *serverConfig {
 	}
 }
 
-// positiveDurationError returns a structured configuration error indicating
-// that the named duration setting must be strictly positive.
-func positiveDurationError(setting string) error {
-	// Wrap the non-positive duration message with the setting name.
-	return tserr.Op(&tserr.OpArgs{
-		Op:  "configure server",
-		Fn:  setting,
-		Err: errors.New("duration must be positive"),
-	})
+// positiveDurationOption returns an Option that sets the duration selected by
+// field to d, rejecting nonpositive values with an error identifying setting.
+func positiveDurationOption(setting string, d time.Duration, field func(*serverConfig) *time.Duration) Option {
+	// Apply the duration only after validation.
+	return func(cfg *serverConfig) error {
+		// Reject zero and negative durations.
+		if d <= 0 {
+			// Identify the invalid setting in the configuration error.
+			return tserr.Op(&tserr.OpArgs{
+				Op:  "configure server",
+				Fn:  setting,
+				Err: errors.New("duration must be positive"),
+			})
+		}
+		// Store the validated duration in the selected field.
+		*field(cfg) = d
+		// Return nil to indicate success.
+		return nil
+	}
 }
 
 // resolveConfig returns a validated serverConfig built by applying opts to the
@@ -100,9 +114,9 @@ func resolveConfig(opts ...Option) (*serverConfig, error) {
 	return cfg, nil
 }
 
-// WithName returns an Option that sets the server display name used in startup
-// log messages to name, or returns an error when name is empty or
-// whitespace-only.
+// WithName returns an Option that sets the display name used in Run and
+// RunContext startup logs. The option trims surrounding whitespace and rejects
+// blank names.
 func WithName(name string) Option {
 	// Return a closure that validates and applies name.
 	return func(cfg *serverConfig) error {
@@ -121,38 +135,23 @@ func WithName(name string) Option {
 }
 
 // WithReadHeaderTimeout returns an Option that sets the maximum duration for
-// reading HTTP request headers to d, or returns an error when d is zero or
-// negative.
+// reading HTTP request headers to d. The option rejects nonpositive durations.
 func WithReadHeaderTimeout(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Reject non-positive header read timeouts.
-		if d <= 0 {
-			// Return a validation error naming ReadHeaderTimeout.
-			return positiveDurationError("ReadHeaderTimeout")
-		}
-		// Store the validated header read timeout.
-		cfg.readHeaderTimeout = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated header read timeout option.
+	return positiveDurationOption("ReadHeaderTimeout", d, func(cfg *serverConfig) *time.Duration {
+		// Select the header read timeout field.
+		return &cfg.readHeaderTimeout
+	})
 }
 
 // WithReadTimeout returns an Option that sets the maximum duration for reading
-// an entire HTTP request to d, or returns an error when d is zero or negative.
+// an entire HTTP request to d. The option rejects nonpositive durations.
 func WithReadTimeout(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Reject non-positive request read timeouts.
-		if d <= 0 {
-			// Return a validation error naming ReadTimeout.
-			return positiveDurationError("ReadTimeout")
-		}
-		// Store the validated request read timeout.
-		cfg.readTimeout = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated request read timeout option.
+	return positiveDurationOption("ReadTimeout", d, func(cfg *serverConfig) *time.Duration {
+		// Select the request read timeout field.
+		return &cfg.readTimeout
+	})
 }
 
 // WithRequestTimeout returns an Option that sets the request context timeout to d
@@ -160,69 +159,39 @@ func WithReadTimeout(d time.Duration) Option {
 // durations. An earlier incoming deadline is preserved, and handlers must observe
 // context cancellation to stop work when the deadline expires.
 func WithRequestTimeout(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Reject non-positive request timeout budgets.
-		if d <= 0 {
-			// Return a validation error naming RequestTimeout.
-			return positiveDurationError("RequestTimeout")
-		}
-		// Store the validated request timeout budget.
-		cfg.requestTimeout = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated request timeout option.
+	return positiveDurationOption("RequestTimeout", d, func(cfg *serverConfig) *time.Duration {
+		// Select the request timeout field.
+		return &cfg.requestTimeout
+	})
 }
 
-// WithWriteTimeoutBuffer returns an Option that sets the safety margin added
-// above RequestTimeout when computing the server's WriteTimeout to d, or
-// returns an error when d is zero or negative.
+// WithWriteTimeoutBuffer returns an Option that adds d to the request timeout
+// to derive the server's WriteTimeout. The option rejects nonpositive durations.
 func WithWriteTimeoutBuffer(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Require a strictly positive buffer so WriteTimeout always exceeds RequestTimeout.
-		if d <= 0 {
-			// Return a validation error naming WriteTimeoutBuffer.
-			return positiveDurationError("WriteTimeoutBuffer")
-		}
-		// Store the validated write timeout safety buffer.
-		cfg.writeTimeoutBuffer = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated write timeout buffer option.
+	return positiveDurationOption("WriteTimeoutBuffer", d, func(cfg *serverConfig) *time.Duration {
+		// Select the write timeout buffer field.
+		return &cfg.writeTimeoutBuffer
+	})
 }
 
 // WithIdleTimeout returns an Option that sets the maximum duration to keep idle
-// keep-alive connections open to d, or returns an error when d is zero or
-// negative.
+// keep-alive connections open to d. The option rejects nonpositive durations.
 func WithIdleTimeout(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Reject non-positive idle connection timeouts.
-		if d <= 0 {
-			// Return a validation error naming IdleTimeout.
-			return positiveDurationError("IdleTimeout")
-		}
-		// Store the validated idle timeout.
-		cfg.idleTimeout = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated idle timeout option.
+	return positiveDurationOption("IdleTimeout", d, func(cfg *serverConfig) *time.Duration {
+		// Select the idle timeout field.
+		return &cfg.idleTimeout
+	})
 }
 
 // WithShutdownTimeout returns an Option that sets the graceful shutdown drain
-// deadline to d, or returns an error when d is zero or negative.
+// deadline for Run and RunContext to d. The option rejects nonpositive durations.
 func WithShutdownTimeout(d time.Duration) Option {
-	// Return a closure that validates and applies d.
-	return func(cfg *serverConfig) error {
-		// Reject non-positive graceful shutdown timeouts.
-		if d <= 0 {
-			// Return a validation error naming ShutdownTimeout.
-			return positiveDurationError("ShutdownTimeout")
-		}
-		// Store the validated shutdown timeout.
-		cfg.shutdownTimeout = d
-		// Return nil to indicate success.
-		return nil
-	}
+	// Construct the validated graceful shutdown timeout option.
+	return positiveDurationOption("ShutdownTimeout", d, func(cfg *serverConfig) *time.Duration {
+		// Select the graceful shutdown timeout field.
+		return &cfg.shutdownTimeout
+	})
 }
