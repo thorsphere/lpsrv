@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv_test
 
@@ -26,7 +28,7 @@ func TestServerTimeoutOptions(t *testing.T) {
 	}
 	// Record the expected defaults for cases that do not override them.
 	defaults := socketTimeouts{readHeader: 5 * time.Second, read: 15 * time.Second, write: 45 * time.Second, idle: 60 * time.Second}
-	// Cover defaults, nil options, valid overrides, precedence, and the exact duration limit.
+	// Cover defaults, nil options, override precedence, and final write timeout validation.
 	tests := []struct {
 		name string         // The subtest name.
 		opts []lpsrv.Option // The options supplied to NewHTTPServer.
@@ -52,6 +54,14 @@ func TestServerTimeoutOptions(t *testing.T) {
 			name: "write timeout at duration limit",
 			opts: []lpsrv.Option{lpsrv.WithRequestTimeout(time.Duration(math.MaxInt64) - time.Nanosecond), lpsrv.WithWriteTimeoutBuffer(time.Nanosecond)},
 			want: socketTimeouts{readHeader: defaults.readHeader, read: defaults.read, write: time.Duration(math.MaxInt64), idle: defaults.idle},
+		},
+		{
+			name: "later override avoids write timeout overflow",
+			opts: []lpsrv.Option{
+				lpsrv.WithWriteTimeoutBuffer(time.Duration(math.MaxInt64)),
+				lpsrv.WithWriteTimeoutBuffer(2 * time.Second),
+			},
+			want: socketTimeouts{readHeader: defaults.readHeader, read: defaults.read, write: 32 * time.Second, idle: defaults.idle},
 		},
 	}
 	// Check each configuration without opening a listener.
@@ -142,7 +152,7 @@ func TestInvalidServerOptions(t *testing.T) {
 
 // TestLifecycleOptions verifies the resolved display name and graceful shutdown deadline.
 func TestLifecycleOptions(t *testing.T) {
-	// Cover the defaults and successful overrides for lifecycle-only settings.
+	// Cover the defaults, overrides, and precedence for lifecycle-only settings.
 	tests := []struct {
 		name         string         // The subtest name.
 		opts         []lpsrv.Option // The options supplied to the resolver.
@@ -152,6 +162,17 @@ func TestLifecycleOptions(t *testing.T) {
 		{name: "defaults", wantName: "Server", wantShutdown: 8 * time.Second},
 		{name: "trimmed name", opts: []lpsrv.Option{lpsrv.WithName(" \tAPI Server\n ")}, wantName: "API Server", wantShutdown: 8 * time.Second},
 		{name: "shutdown override", opts: []lpsrv.Option{lpsrv.WithShutdownTimeout(2 * time.Second)}, wantName: "Server", wantShutdown: 2 * time.Second},
+		{
+			name: "last lifecycle option for each setting wins",
+			opts: []lpsrv.Option{
+				lpsrv.WithName("First"),
+				lpsrv.WithShutdownTimeout(time.Second),
+				lpsrv.WithName(" Final "),
+				lpsrv.WithShutdownTimeout(3 * time.Second),
+			},
+			wantName:     "Final",
+			wantShutdown: 3 * time.Second,
+		},
 	}
 	// Resolve lifecycle settings without starting or stopping a server.
 	for _, tt := range tests {
