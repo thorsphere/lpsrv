@@ -4,9 +4,9 @@ First of all, thank you for your interest in the project! Feedback, bug reports,
 
 ## Our Contribution Policy
 
-To keep this project sustainable while protecting its future development, the project is published under the **Functional Source License (FSL-1.1-ALv2)**. All code is copyright (c) 2026 thorsphere. The software is free for non-commercial, educational, and internal use, while commercial use requires a separate license. 
+The project is published under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Any use not permitted by the license requires a separate license from thorsphere.
 
-To maintain 100% copyright ownership of the codebase and ensure a smooth transition to the Apache 2.0 license after the two-year period, **we do not accept direct code contributions via Pull Requests.**
+To retain copyright ownership of the codebase, **we do not accept direct code contributions via pull requests.**
 
 Instead of contributing code directly, we highly encourage you to contribute through ideas, feedback, and bug reports. Any unsolicited code contributions submitted via Pull Requests will be closed without review. By submitting any feedback or ideas, you acknowledge that you grant us a perpetual, irrevocable, worldwide license to use and implement those ideas without restriction or compensation.
 
