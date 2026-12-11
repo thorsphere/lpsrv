@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv_test
 
@@ -28,11 +30,14 @@ func TestValidateBearerToken(t *testing.T) {
 		{name: "trailing padding", token: "Az09-._~+/===", valid: true},
 		{name: "empty"},
 		{name: "whitespace only", token: " \t"},
+		{name: "Unicode whitespace only", token: "\u00a0"},
 		{name: "embedded space", token: "secret value"},
 		{name: "leading space", token: " secret"},
 		{name: "trailing space", token: "secret "},
 		{name: "tab", token: "secret\tvalue"},
+		{name: "control character", token: "secret\x00value"},
 		{name: "non-ASCII", token: "sécret"},
+		{name: "invalid UTF-8", token: "secret\xffvalue"},
 		{name: "comma", token: "secret,value"},
 		{name: "padding only", token: "=="},
 		{name: "embedded padding", token: "secret=value=="},
@@ -58,8 +63,12 @@ func TestValidateBearerToken(t *testing.T) {
 				// Fail without printing either the secret or the error containing it.
 				t.Fatal("validation error exposes the token")
 			}
+			// Detect forwarding even if an unauthorized response has already been written.
+			forwarded := false
 			// Mark forwarded requests with a distinct status.
 			handler := lpsrv.RequireBearerAuth(tt.token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				// Record the downstream invocation.
+				forwarded = true
 				// Indicate that authentication succeeded.
 				w.WriteHeader(http.StatusNoContent)
 			}))
@@ -80,6 +89,11 @@ func TestValidateBearerToken(t *testing.T) {
 			}
 			// Verify the recorded status and read the committed headers.
 			resp := recordedHandlerResponse(t, w, wantStatus)
+			// Verify the handler runs only with a valid configuration.
+			if forwarded != tt.valid {
+				// Report unexpected forwarding without printing the token.
+				t.Errorf("downstream handler called = %t, want %t", forwarded, tt.valid)
+			}
 			// Require the Bearer challenge on invalid configurations.
 			if !tt.valid {
 				// Compare the committed challenge with the expected scheme.
@@ -139,9 +153,12 @@ func TestRequireBearerAuthScheme(t *testing.T) {
 		{name: "lowercase scheme", headers: []string{"bearer Token"}, wantStatus: http.StatusNoContent},
 		{name: "mixed case and multiple spaces", headers: []string{"bEaReR   Token"}, wantStatus: http.StatusNoContent},
 		{name: "token case mismatch", headers: []string{"Bearer token"}, wantStatus: http.StatusUnauthorized},
+		{name: "shorter token", headers: []string{"Bearer Toke"}, wantStatus: http.StatusUnauthorized},
+		{name: "longer token", headers: []string{"Bearer Tokens"}, wantStatus: http.StatusUnauthorized},
 		{name: "missing separator", headers: []string{"BearerToken"}, wantStatus: http.StatusUnauthorized},
 		{name: "tab separator", headers: []string{"Bearer\tToken"}, wantStatus: http.StatusUnauthorized},
 		{name: "tab after space", headers: []string{"Bearer \tToken"}, wantStatus: http.StatusUnauthorized},
+		{name: "Unicode separator", headers: []string{"Bearer\u00a0Token"}, wantStatus: http.StatusUnauthorized},
 		{name: "incorrect scheme", headers: []string{"Basic Token"}, wantStatus: http.StatusUnauthorized},
 		{name: "missing token", headers: []string{"Bearer  "}, wantStatus: http.StatusUnauthorized},
 		{name: "missing header", wantStatus: http.StatusUnauthorized},
@@ -184,6 +201,8 @@ func TestRequireBearerAuthScheme(t *testing.T) {
 			if tt.wantStatus == http.StatusUnauthorized {
 				// Compare the committed challenge with the expected scheme.
 				checkHandlerString(t, "WWW-Authenticate", resp.Header.Get("WWW-Authenticate"), "Bearer")
+				// Require a generic response that does not disclose why authentication failed.
+				checkHandlerString(t, "response body", w.Body.String(), http.StatusText(http.StatusUnauthorized)+"\n")
 				// Check that rejection did not invoke the downstream handler.
 				if calls != 0 {
 					// Report unexpected forwarding of a rejected request.
@@ -192,6 +211,8 @@ func TestRequireBearerAuthScheme(t *testing.T) {
 				// Skip the success assertions for rejected requests.
 				return
 			}
+			// Check that successful authentication does not issue a challenge.
+			checkHandlerString(t, "WWW-Authenticate", resp.Header.Get("WWW-Authenticate"), "")
 			// Check that an accepted request was forwarded exactly once.
 			if calls != 1 {
 				// Report an unexpected call count.
