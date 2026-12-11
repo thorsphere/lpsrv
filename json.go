@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -20,11 +22,12 @@ import (
 const jsonContentType = "application/json"
 
 // DecodeJSON returns the single JSON value of type T decoded from the body of
-// r, enforcing a positive maxBytes limit via w and rejecting unknown fields
-// and trailing data. On success it returns a zero status code and nil error.
+// r, enforcing a positive maxBytes limit via w and rejecting unknown struct
+// fields and trailing data. On success it returns a zero status code and nil error.
 // On failure it returns the zero value of T and a structured error, with status
-// 400 for invalid request bodies, 413 for oversized bodies, or 500 if maxBytes
-// is zero or negative.
+// 400 for invalid request bodies, 413 when decoding detects an exceeded limit,
+// or 500 if maxBytes is zero or negative. It does not read the rest of an invalid
+// body to determine its full size.
 func DecodeJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (T, int, error) {
 	// Prepare the zero value of T for error returns.
 	var zero T
@@ -52,43 +55,47 @@ func DecodeJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64) (
 	var payload T
 	// Decode the primary JSON value from the bounded request body.
 	if err := dec.Decode(&payload); err != nil {
-		// Prepare to match an oversized-body error from MaxBytesReader.
-		var maxErr *http.MaxBytesError
-		// Check whether reading the payload exceeded maxBytes.
-		if errors.As(err, &maxErr) {
-			// Reject oversized payloads with 413 Request Entity Too Large.
-			return zero, http.StatusRequestEntityTooLarge, tserr.TooLarge(&tserr.TooLargeArgs{
-				F:        "request body",
-				Actual:   maxErr.Limit + 1,
-				MaxBytes: maxErr.Limit,
-			})
-		}
-		// Reject malformed or empty JSON bodies with 400 Bad Request.
-		return zero, http.StatusBadRequest, tserr.InvalidJson(err)
+		// Map the primary decode failure to a client status and structured error.
+		status, decodeErr := jsonDecodeError(err, err)
+		// Return no partially decoded value.
+		return zero, status, decodeErr
 	}
 	// Check that no trailing data follows the single JSON value.
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		// Prepare to match an oversized-body error encountered while scanning trailing bytes.
-		var maxErr *http.MaxBytesError
-		// Check whether trailing whitespace or data pushed the body past maxBytes.
-		if errors.As(err, &maxErr) {
-			// Reject oversized payloads with 413 Request Entity Too Large.
-			return zero, http.StatusRequestEntityTooLarge, tserr.TooLarge(&tserr.TooLargeArgs{
-				F:        "request body",
-				Actual:   maxErr.Limit + 1,
-				MaxBytes: maxErr.Limit,
-			})
-		}
-		// Reject trailing JSON tokens with 400 Bad Request.
-		return zero, http.StatusBadRequest, tserr.InvalidJson(errors.New("unexpected trailing data"))
+		// Map the trailing decode failure without exposing its parser details.
+		status, decodeErr := jsonDecodeError(err, errors.New("unexpected trailing data"))
+		// Return no value when the body contains more than one JSON value.
+		return zero, status, decodeErr
 	}
 	// Return the validated payload, zero status, and nil error to indicate success.
 	return payload, 0, nil
 }
 
+// jsonDecodeError returns the HTTP status and structured error for a failed
+// decode. If err is not a size error, invalid describes the invalid JSON.
+func jsonDecodeError(err, invalid error) (int, error) {
+	// Prepare to match an oversized-body error from MaxBytesReader.
+	var maxErr *http.MaxBytesError
+	// Check whether the decoder received a size error.
+	if errors.As(err, &maxErr) {
+		// Report the minimum size known to have exceeded the limit.
+		return http.StatusRequestEntityTooLarge, tserr.TooLarge(&tserr.TooLargeArgs{
+			F:        "request body",
+			Actual:   maxErr.Limit + 1,
+			MaxBytes: maxErr.Limit,
+		})
+	}
+	// Reject invalid JSON or trailing data with a client error.
+	return http.StatusBadRequest, tserr.InvalidJson(invalid)
+}
+
 // WriteJSON marshals payload in memory before writing a JSON response with
 // status to w. It requires a non-nil r and a final HTTP status (200–599).
-// For statuses 204, 205, and 304, it writes only the status and ignores payload.
+// For statuses 204, 205, and 304 and successful CONNECT responses, it commits
+// the status without marshaling payload or writing a body. It removes any
+// Content-Length for 204, 205, and successful CONNECT responses, and any
+// Transfer-Encoding for 204 and successful CONNECT responses. It does not
+// establish a CONNECT tunnel.
 // Invalid arguments or marshaling failures are logged and produce a sanitized
 // 500 Internal Server Error. Responses to HEAD requests omit the body.
 func WriteJSON(w http.ResponseWriter, r *http.Request, status int, payload any) {
@@ -112,10 +119,25 @@ func WriteJSON(w http.ResponseWriter, r *http.Request, status int, payload any) 
 		// Stop before attempting to encode the payload.
 		return
 	}
-	// Skip marshaling and body writes for statuses that prohibit content.
-	switch status {
-	case http.StatusNoContent, http.StatusResetContent, http.StatusNotModified:
-		// Commit the status without adding a JSON Content-Type header.
+	// Identify successful CONNECT responses, which cannot carry HTTP content.
+	connect := r.Method == http.MethodConnect && status < http.StatusMultipleChoices
+	// Clear incompatible framing before committing a response without content.
+	if connect || status == http.StatusNoContent || status == http.StatusResetContent {
+		// Remove any length that might describe the unused payload.
+		w.Header().Del("Content-Length")
+		// CONNECT and 204 responses also prohibit transfer encoding.
+		if connect || status == http.StatusNoContent {
+			// Remove transfer encoding before the headers are committed.
+			w.Header().Del("Transfer-Encoding")
+		}
+		// Commit the status without adding JSON headers or marshaling payload.
+		w.WriteHeader(status)
+		// Stop before processing the payload.
+		return
+	}
+	// A 304 response has no content but may carry representation metadata.
+	if status == http.StatusNotModified {
+		// Commit the status without changing caller-supplied headers.
 		w.WriteHeader(status)
 		// Stop before processing the payload.
 		return
@@ -162,7 +184,7 @@ func writeJSONInternalError(w http.ResponseWriter, head bool, err error) {
 	// Discard any length set for the original response.
 	header.Del("Content-Length")
 	// Match the headers on the equivalent plain-text error response.
-	header.Set(contentTypeHeader, "text/plain; charset=utf-8")
+	header.Set(contentTypeHeader, plainTextContentType)
 	// Prevent content-type sniffing, consistent with http.Error.
 	header.Set("X-Content-Type-Options", "nosniff")
 	// Commit the error status without writing a body.
