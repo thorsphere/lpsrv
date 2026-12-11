@@ -48,6 +48,13 @@ and [README examples](README.md#getting-started).
 
 ## HTTP and security invariants
 
+- **Preserve safeguards:** Treat existing safety and security measures as
+  intentional. Do not remove, weaken, bypass, or change them as a cleanup,
+  refactor, optimization, or incidental bug fix. If a safeguard appears
+  incorrect or conflicts with tests or documentation, report the discrepancy
+  and its security impact; leave the safeguard in place unless the maintainer
+  explicitly approves changing it. Preserve regression tests that enforce
+  these protections.
 - **Bearer auth:** Validate configured tokens against RFC 6750 and fail closed.
   Reject missing or duplicate `Authorization` values; preserve the
   case-insensitive scheme and ASCII space separator. Precompute the configured
@@ -67,7 +74,8 @@ and [README examples](README.md#getting-started).
   a body. Set `Allow` before writing a `405` via `tserr.MethodNotAllowed`.
   `WriteError` does not infer `Allow` or `WWW-Authenticate`; callers must set
   the appropriate header before using it for `405` or `401`. Log server errors
-  with `tslog.Error` and return only standard status text for `5xx` responses.
+  with `tslog.Error`. `WriteError` sends a generic `500 Internal Server Error`
+  for every supplied `5xx` status; do not expose the original status or error.
 
 ## Quality and coding style
 
