@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -44,7 +46,9 @@ func requestPath(r *http.Request) string {
 // only the method or methods valid for that endpoint: pass a single method
 // (such as http.MethodPost) to require an exact match, or multiple methods
 // (such as http.MethodGet and http.MethodHead) only when that same endpoint
-// handles all of them.
+// handles all of them. Matching is case-sensitive after trimming surrounding
+// whitespace from allowed entries; blank entries are ignored and duplicate
+// entries are listed only once in Allow, in first-seen order.
 func RequireMethod(w http.ResponseWriter, r *http.Request, resource string, allowed ...string) bool {
 	// Default the incoming request method to empty when r is nil.
 	method := ""
@@ -53,10 +57,16 @@ func RequireMethod(w http.ResponseWriter, r *http.Request, resource string, allo
 		// Capture the request method string.
 		method = r.Method
 	}
-	// Collect unique non-empty allowed method names for matching and the Allow header.
+	// Match without building an Allow list on the success path.
+	for _, m := range allowed {
+		// Require a nonempty request method and an exact match after trimming.
+		if method != "" && method == strings.TrimSpace(m) {
+			// Leave the response untouched on success.
+			return true
+		}
+	}
+	// Collect unique nonempty entries only for the rejection response.
 	permitted := make([]string, 0, len(allowed))
-	// Track whether the incoming method matches any permitted method.
-	matched := false
 	// Inspect each candidate HTTP method supplied by the caller.
 	for _, m := range allowed {
 		// Trim surrounding whitespace from the candidate method name.
@@ -71,21 +81,11 @@ func RequireMethod(w http.ResponseWriter, r *http.Request, resource string, allo
 			// Record the unique allowed method for the Allow header.
 			permitted = append(permitted, trimmed)
 		}
-		// Check whether the incoming request method matches this allowed method.
-		if method == trimmed {
-			// Mark the incoming method as permitted.
-			matched = true
-		}
-	}
-	// Return true without modifying w when the request method is permitted.
-	if matched {
-		// Report that method validation succeeded.
-		return true
 	}
 	// Set the RFC 9110 Allow header even when no methods are permitted.
 	w.Header().Set(allowHeader, strings.Join(permitted, ", "))
 	// Write the structured 405 Method Not Allowed error response.
-	http.Error(w, tserr.MethodNotAllowed(&tserr.MethodNotAllowedArgs{Method: method, Resource: resource}).Error(), http.StatusMethodNotAllowed)
+	WriteError(w, http.StatusMethodNotAllowed, tserr.MethodNotAllowed(&tserr.MethodNotAllowedArgs{Method: method, Resource: resource}))
 	// Report that the incoming request method was rejected.
 	return false
 }
@@ -131,16 +131,16 @@ func writeInternalError(w http.ResponseWriter, err error) {
 	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 }
 
-// WriteError writes an HTTP error response with status to w: for 4xx status
-// codes it writes err's message (or the standard HTTP status text when err is
-// nil), for valid 5xx status codes it logs err and writes only the sanitized
-// HTTP status text, and for out-of-range status codes it logs err and writes a
-// sanitized 500 Internal Server Error. WriteError does not set protocol
+// WriteError writes a recognized 4xx status to w with err's message (or the
+// standard HTTP status text when err is nil). For every other status, including
+// all 5xx statuses, it logs non-nil err via tslog and sends a generic 500
+// Internal Server Error without exposing the original status or error details.
+// WriteError does not set protocol
 // challenge or method headers; use RequireBearerAuth for 401 Unauthorized
 // responses and RequireMethod for 405 Method Not Allowed responses (or set
 // WWW-Authenticate / Allow on w before calling WriteError).
 func WriteError(w http.ResponseWriter, status int, err error) {
-	// Normalizestatus codes outside 400-599 or unrecognized status codes to 500.
+	// Normalize status codes outside 400-599 or unrecognized status codes to 500.
 	if status < http.StatusBadRequest || status > 599 || http.StatusText(status) == "" {
 		// Log err and write a sanitized 500 Internal Server Error response.
 		writeInternalError(w, err)
@@ -154,8 +154,8 @@ func WriteError(w http.ResponseWriter, status int, err error) {
 			// Record the full error in structured server logs.
 			tslog.Error(err)
 		}
-		// Write the standard 5xx status text without internal error details.
-		http.Error(w, http.StatusText(status), status)
+		// Send a generic 500 without the original status or error details.
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		// Stop after writing the sanitized 5xx response.
 		return
 	}
@@ -170,20 +170,32 @@ func WriteError(w http.ResponseWriter, status int, err error) {
 	http.Error(w, msg, status)
 }
 
+// isMissingHandler reports whether handler is a nil interface or a nil http.HandlerFunc.
+func isMissingHandler(handler http.Handler) bool {
+	// Detect a nil HandlerFunc even when it is wrapped in a non-nil interface.
+	handlerFunc, isHandlerFunc := handler.(http.HandlerFunc)
+	// Leave other handler types alone because their methods may accept nil receivers.
+	return handler == nil || (isHandlerFunc && handlerFunc == nil)
+}
+
 // TimeoutMiddleware returns an http.Handler that bounds each request's context
-// to timeout (falling back to defaultRequestTimeout when timeout is zero or
-// negative) before invoking next, or responds with 500 Internal Server Error
-// if next is nil.
+// to timeout (defaulting to 30 seconds when timeout is nonpositive) before
+// invoking next. It responds with a generic 500 Internal Server Error if next
+// is a nil interface or a nil http.HandlerFunc.
+// An earlier parent deadline still applies. The middleware does not interrupt
+// next or write a timeout response; next must honor context cancellation.
 func TimeoutMiddleware(timeout time.Duration, next http.Handler) http.Handler {
 	// Fall back to defaultRequestTimeout when a non-positive timeout is supplied.
 	if timeout <= 0 {
 		// Apply the package default per-request deadline.
 		timeout = defaultRequestTimeout
 	}
+	// Check the downstream handler once before serving requests.
+	missingHandler := isMissingHandler(next)
 	// Return an http.HandlerFunc that attaches a bounded context to each request.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Guard against a nil downstream handler so requests never panic.
-		if next == nil {
+		// Guard against dispatching to a missing downstream handler.
+		if missingHandler {
 			// Log and write a sanitized 500 Internal Server Error for the missing handler.
 			writeInternalError(w, tserr.Empty("handler"))
 			// Stop processing when no downstream handler is configured.
