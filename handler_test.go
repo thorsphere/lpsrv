@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv_test
 
@@ -34,6 +36,8 @@ func TestRequireMethodAllow(t *testing.T) {
 		{name: "case-sensitive mismatch", method: "get", allowed: []string{http.MethodGet}, wantAllow: "GET"},
 		{name: "nil request", allowed: []string{http.MethodGet}, wantAllow: "GET"},
 		{name: "exact match", method: http.MethodPost, allowed: []string{http.MethodPost}, wantMatch: true},
+		{name: "trimmed match after nonmatches", method: http.MethodHead, allowed: []string{"", http.MethodGet, " HEAD\t"}, wantMatch: true},
+		{name: "lowercase extension method", method: "custom", allowed: []string{"custom"}, wantMatch: true},
 	}
 	// Run each case with its request method and permitted list.
 	for _, tt := range tests {
@@ -188,8 +192,11 @@ func TestWriteError(t *testing.T) {
 		{name: "client status text", status: http.StatusNotFound, wantStatus: http.StatusNotFound, wantBody: "Not Found\n"},
 		{name: "preserved challenge", status: http.StatusUnauthorized, header: "WWW-Authenticate", headerValue: "Bearer", wantStatus: http.StatusUnauthorized, wantBody: "Unauthorized\n"},
 		{name: "preserved method list", status: http.StatusMethodNotAllowed, header: "Allow", headerValue: "GET, HEAD", wantStatus: http.StatusMethodNotAllowed, wantBody: "Method Not Allowed\n"},
-		{name: "sanitized server error", status: http.StatusBadGateway, err: detail, wantStatus: http.StatusBadGateway, wantBody: "Bad Gateway\n"},
-		{name: "server error without detail", status: http.StatusServiceUnavailable, wantStatus: http.StatusServiceUnavailable, wantBody: "Service Unavailable\n"},
+		{name: "no inferred challenge", status: http.StatusUnauthorized, wantStatus: http.StatusUnauthorized, wantBody: "Unauthorized\n"},
+		{name: "no inferred method list", status: http.StatusMethodNotAllowed, wantStatus: http.StatusMethodNotAllowed, wantBody: "Method Not Allowed\n"},
+		{name: "server error hides status and detail", status: http.StatusBadGateway, err: detail, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
+		{name: "server error hides status without detail", status: http.StatusServiceUnavailable, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
+		{name: "unrecognized 5xx status", status: 599, err: detail, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
 		{name: "below error range", status: http.StatusOK, err: detail, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
 		{name: "above error range", status: 600, err: detail, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
 		{name: "unrecognized error status", status: 499, wantStatus: http.StatusInternalServerError, wantBody: "Internal Server Error\n"},
@@ -211,10 +218,21 @@ func TestWriteError(t *testing.T) {
 			resp := recordedHandlerResponse(t, w, tt.wantStatus)
 			// Compare the full response body to catch unintended error details.
 			checkHandlerString(t, "response body", w.Body.String(), tt.wantBody)
-			// Verify the caller-supplied header survived the error write.
-			if tt.header != "" {
-				// Compare the committed header value.
-				checkHandlerString(t, tt.header, resp.Header.Get(tt.header), tt.headerValue)
+			// Verify that protocol headers are preserved but never inferred.
+			for _, header := range []string{"Allow", "WWW-Authenticate"} {
+				// Read the committed values, distinguishing absent from explicitly empty.
+				values := resp.Header.Values(header)
+				// Check that the caller's header survived unchanged.
+				if header == tt.header {
+					// Require exactly the caller's value.
+					if len(values) != 1 || values[0] != tt.headerValue {
+						// Report the actual values, including duplicate values.
+						t.Errorf("%s values = %q, want [%q]", header, values, tt.headerValue)
+					}
+				} else if len(values) != 0 {
+					// Report a header added by WriteError rather than the caller.
+					t.Errorf("unexpected %s values: %q", header, values)
+				}
 			}
 		})
 	}
@@ -222,19 +240,22 @@ func TestWriteError(t *testing.T) {
 
 // TestTimeoutMiddleware verifies deadline selection, child cancellation, and the missing-handler response.
 func TestTimeoutMiddleware(t *testing.T) {
-	// Define cases for explicit and default budgets, an earlier parent deadline, and a missing handler.
+	// Define cases for explicit and default budgets, parent deadlines, and a missing handler.
 	tests := []struct {
 		name          string        // The subtest name.
 		timeout       time.Duration // The timeout passed to the middleware.
 		wantTimeout   time.Duration // The handler's expected timeout budget.
 		parentTimeout time.Duration // The incoming deadline budget, or zero for none.
-		nilHandler    bool          // Whether to pass a nil downstream handler.
+		missing       bool          // Whether to test a missing downstream handler.
+		next          http.Handler  // The missing handler to pass when missing is true.
 	}{
 		{name: "explicit timeout", timeout: time.Minute, wantTimeout: time.Minute},
 		{name: "zero uses default", wantTimeout: 30 * time.Second},
 		{name: "negative uses default", timeout: -time.Second, wantTimeout: 30 * time.Second},
-		{name: "earlier parent deadline", timeout: 2 * time.Minute, parentTimeout: time.Minute},
-		{name: "nil handler", nilHandler: true},
+		{name: "earlier parent deadline", timeout: 2 * time.Minute, wantTimeout: 2 * time.Minute, parentTimeout: time.Minute},
+		{name: "later parent deadline", timeout: time.Minute, wantTimeout: time.Minute, parentTimeout: 2 * time.Minute},
+		{name: "nil handler", missing: true},
+		{name: "nil HandlerFunc", missing: true, next: http.HandlerFunc(nil)},
 	}
 	// Dispatch requests directly through the middleware.
 	for _, tt := range tests {
@@ -255,10 +276,10 @@ func TestTimeoutMiddleware(t *testing.T) {
 			}
 			// Retain the downstream context for inspection after the handler returns.
 			var child context.Context
-			// Leave the handler nil unless the case expects a downstream call.
-			var next http.Handler
+			// Start with the missing handler supplied by the case.
+			next := tt.next
 			// Install a downstream handler for deadline tests.
-			if !tt.nilHandler {
+			if !tt.missing {
 				// Capture the downstream context and write a recognizable status.
 				next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					// Save the context so cancellation can be checked after dispatch.
@@ -281,7 +302,7 @@ func TestTimeoutMiddleware(t *testing.T) {
 			// Take the upper time bound immediately after dispatch.
 			after := time.Now()
 			// Check that the missing handler produces a sanitized 500.
-			if tt.nilHandler {
+			if tt.missing {
 				// Verify the committed failure status.
 				recordedHandlerResponse(t, w, http.StatusInternalServerError)
 				// Verify that no configuration details appear in the body.
@@ -300,8 +321,8 @@ func TestTimeoutMiddleware(t *testing.T) {
 			earliest, latest := before.Add(tt.wantTimeout), after.Add(tt.wantTimeout)
 			// Use the exact parent deadline when it is earlier than the middleware budget.
 			if parentDeadline, ok := r.Context().Deadline(); ok {
-				// Require the incoming deadline to be preserved.
-				earliest, latest = parentDeadline, parentDeadline
+				// Bound the expected deadline by the parent at both ends of the dispatch window.
+				earliest, latest = minTime(earliest, parentDeadline), minTime(latest, parentDeadline)
 			}
 			// Verify the deadline without waiting for it to expire.
 			if deadline, ok := child.Deadline(); !ok || deadline.Before(earliest) || deadline.After(latest) {
@@ -320,6 +341,45 @@ func TestTimeoutMiddleware(t *testing.T) {
 			}
 		})
 	}
+}
+
+// minTime returns the earlier of a and b.
+func minTime(a, b time.Time) time.Time {
+	// Check whether b precedes a.
+	if b.Before(a) {
+		// Return the earlier bound.
+		return b
+	}
+	// Return a when it is earlier or the bounds are equal.
+	return a
+}
+
+// TestTimeoutMiddlewareCanceledParent verifies that cancellation reaches next without replacing its response.
+func TestTimeoutMiddlewareCanceledParent(t *testing.T) {
+	// Create a request whose context is already canceled.
+	parent, cancel := context.WithCancel(context.Background())
+	// Cancel the parent before dispatch.
+	cancel()
+	// Attach the canceled parent to a socket-free request.
+	r := httptest.NewRequestWithContext(parent, http.MethodGet, "/", nil)
+	// Record the downstream response.
+	w := httptest.NewRecorder()
+	// Check that the downstream handler can still choose the response.
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Verify that the handler sees the parent's cancellation.
+		if err := r.Context().Err(); err != context.Canceled {
+			// Report missing or unexpected cancellation.
+			t.Errorf("downstream context error = %v, want %v", err, context.Canceled)
+		}
+		// Choose a status that identifies the downstream response.
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// Dispatch the canceled request and let the handler select the response.
+	lpsrv.TimeoutMiddleware(time.Minute, next).ServeHTTP(w, r)
+	// Verify that the middleware did not substitute a timeout response.
+	recordedHandlerResponse(t, w, http.StatusNoContent)
+	// Verify that the middleware did not append a timeout message.
+	checkHandlerString(t, "response body", w.Body.String(), "")
 }
 
 // recordedHandlerResponse returns the committed response and checks its status.
