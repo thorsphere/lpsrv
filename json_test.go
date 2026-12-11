@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv_test
 
@@ -48,6 +50,7 @@ func TestDecodeJSON(t *testing.T) {
 		{name: "wrong field type", body: `{"name":42}`, maxBytes: bodyBytes, wantStatus: http.StatusBadRequest},
 		{name: "unknown field", body: `{"name":"Ada","extra":true}`, maxBytes: 64, wantStatus: http.StatusBadRequest},
 		{name: "second JSON value", body: validBody + ` {}`, maxBytes: bodyBytes + 3, wantStatus: http.StatusBadRequest},
+		{name: "trailing null value", body: validBody + ` null`, maxBytes: bodyBytes + 5, wantStatus: http.StatusBadRequest},
 		{name: "trailing invalid data", body: validBody + ` !`, maxBytes: bodyBytes + 2, wantStatus: http.StatusBadRequest},
 		{name: "object exceeds limit", body: validBody, maxBytes: bodyBytes - 1, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "trailing whitespace exceeds limit", body: validBody + " ", maxBytes: bodyBytes, wantStatus: http.StatusRequestEntityTooLarge},
@@ -131,6 +134,8 @@ func TestWriteJSON(t *testing.T) {
 		{name: "four-digit status", method: http.MethodGet, status: 1000, wantStatus: http.StatusInternalServerError, wantType: "text/plain; charset=utf-8", wantBody: "Internal Server Error\n"},
 		{name: "unregistered final status", method: http.MethodGet, status: 599, wantStatus: 599, wantType: "application/json", wantBody: `null`},
 		{name: "HEAD omits body", method: http.MethodHead, status: http.StatusAccepted, payload: "Ada", wantStatus: http.StatusAccepted, wantType: "application/json"},
+		{name: "successful CONNECT ignores payload", method: http.MethodConnect, status: http.StatusOK, payload: func() {}, wantStatus: http.StatusOK},
+		{name: "unsuccessful CONNECT writes JSON", method: http.MethodConnect, status: http.StatusForbidden, payload: "denied", wantStatus: http.StatusForbidden, wantType: "application/json", wantBody: `"denied"`},
 		{name: "204 ignores an unmarshalable payload", method: http.MethodGet, status: http.StatusNoContent, payload: func() {}, wantStatus: http.StatusNoContent},
 		{name: "205 ignores an unmarshalable payload", method: http.MethodPost, status: http.StatusResetContent, payload: func() {}, wantStatus: http.StatusResetContent},
 		{name: "304 ignores an unmarshalable payload", method: http.MethodGet, status: http.StatusNotModified, payload: func() {}, wantStatus: http.StatusNotModified},
@@ -187,6 +192,64 @@ func TestWriteJSON(t *testing.T) {
 			if tt.failWrite && failingWriter.writes != 1 {
 				// Report the unexpected number of write attempts.
 				t.Errorf("body write attempts = %d, want 1", failingWriter.writes)
+			}
+		})
+	}
+}
+
+// TestWriteJSONBodylessHeaders verifies that WriteJSON removes incompatible
+// framing without discarding headers that may describe a representation.
+func TestWriteJSONBodylessHeaders(t *testing.T) {
+	// Define the headers to inspect before and after committing the response.
+	const (
+		lengthHeader   = "Content-Length"         // The content length metadata or framing header.
+		transferHeader = "Transfer-Encoding"      // The transfer coding header.
+		sniffHeader    = "X-Content-Type-Options" // The header that disables content sniffing on errors.
+	)
+	// Define cases for framing that must be removed or preserved by the codec.
+	tests := []struct {
+		name         string // The subtest name.
+		method       string // The request method.
+		status       int    // The status supplied to WriteJSON.
+		length       string // The preexisting Content-Length value.
+		transfer     string // The preexisting Transfer-Encoding value.
+		wantLength   string // The expected committed Content-Length value.
+		wantTransfer string // The expected committed Transfer-Encoding value.
+		wantSniff    string // The expected committed X-Content-Type-Options value.
+	}{
+		{name: "204 clears framing", method: http.MethodGet, status: http.StatusNoContent, length: "10", transfer: "chunked"},
+		{name: "205 clears stale length", method: http.MethodPost, status: http.StatusResetContent, length: "10"},
+		{name: "304 preserves representation length", method: http.MethodGet, status: http.StatusNotModified, length: "10", wantLength: "10"},
+		{name: "CONNECT clears framing", method: http.MethodConnect, status: http.StatusAccepted, length: "10", transfer: "chunked"},
+		{name: "HEAD preserves representation length", method: http.MethodHead, status: http.StatusOK, length: "4", wantLength: "4"},
+		{name: "HEAD error clears stale length", method: http.MethodHead, status: http.StatusEarlyHints, length: "10", wantSniff: "nosniff"},
+	}
+	// Run each case with an independent recorder.
+	for _, tt := range tests {
+		// Verify the headers that were present when the response was committed.
+		t.Run(tt.name, func(t *testing.T) {
+			// Create the request and recorder without opening a socket.
+			r := httptest.NewRequest(tt.method, "/widgets", nil)
+			// Record headers and body writes independently of net/http's wire framing.
+			w := httptest.NewRecorder()
+			// Set the length that the caller prepared for the response.
+			w.Header().Set(lengthHeader, tt.length)
+			// Set the transfer coding only when the case supplies one.
+			if tt.transfer != "" {
+				// Add a transfer coding that the codec may need to clear.
+				w.Header().Set(transferHeader, tt.transfer)
+			}
+			// Pass a JSON string that would marshal to four bytes.
+			lpsrv.WriteJSON(w, r, tt.status, "ok")
+			// Read the committed headers, not the recorder's mutable header map.
+			header := w.Result().Header
+			// Compare each framing or error header with its expected value.
+			for key, want := range map[string]string{lengthHeader: tt.wantLength, transferHeader: tt.wantTransfer, sniffHeader: tt.wantSniff} {
+				// Check the committed value for this header.
+				if got := header.Get(key); got != want {
+					// Report the unexpected header value.
+					t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: key, Actual: got, Want: want}))
+				}
 			}
 		})
 	}
