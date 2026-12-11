@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -58,8 +60,14 @@ func writeUnauthorized(w http.ResponseWriter) {
 // not match. An authenticated request receives 500 Internal Server Error if next
 // is a nil interface or a nil http.HandlerFunc.
 func RequireBearerAuth(tok string, next http.Handler) http.Handler {
-	// Validate the configured token once before handling requests.
-	validTok := ValidateBearerToken(tok) == nil
+	// Reject invalid configuration before hashing the token or retaining the downstream handler.
+	if err := ValidateBearerToken(tok); err != nil {
+		// Return middleware that always challenges the request.
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			// Write the 401 challenge without inspecting the request.
+			writeUnauthorized(w)
+		})
+	}
 	// Precompute the SHA-256 digest of the configured token.
 	expectedHash := sha256.Sum256([]byte(tok))
 	// Check for a HandlerFunc whose nil value would be hidden by the interface.
@@ -68,13 +76,6 @@ func RequireBearerAuth(tok string, next http.Handler) http.Handler {
 	missingHandler := next == nil || (isHandlerFunc && handlerFunc == nil)
 	// Return an http.HandlerFunc that enforces bearer authentication on each request.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Reject all requests if the middleware was configured with an invalid token.
-		if !validTok {
-			// Write the 401 challenge response for an invalid configured token.
-			writeUnauthorized(w)
-			// Stop processing the unauthenticated request.
-			return
-		}
 		// Read all Authorization header values to detect missing or duplicate headers.
 		vals := r.Header.Values(authorizationHeader)
 		// Reject requests that omit Authorization or supply multiple Authorization headers.
