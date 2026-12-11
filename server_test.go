@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv_test
 
@@ -16,6 +18,7 @@ import (
 	"sync/atomic"       // Import the sync/atomic package for tracking unexpected listener calls.
 	"syscall"           // Import the syscall package for the Cloud Run termination signal.
 	"testing"           // Import the testing package for table-driven tests.
+	"testing/synctest"  // Import the testing/synctest package for deterministic lifecycle ordering.
 	"time"              // Import the time package for deadline and timeout assertions.
 
 	"github.com/thorsphere/lpsrv" // Import the lpsrv package under test.
@@ -154,6 +157,7 @@ func TestNewHTTPServerInputs(t *testing.T) {
 		{name: "empty address", handler: handler, wantErr: tserr.Empty("address")},
 		{name: "blank address", addr: " \t\n", handler: handler, wantErr: tserr.Empty("address")},
 		{name: "nil handler", addr: ":8080", wantErr: tserr.Empty("handler")},
+		{name: "nil HandlerFunc", addr: ":8080", handler: http.HandlerFunc(nil), wantErr: tserr.Empty("handler")},
 		{name: "padded address", addr: " \t:8080\n", handler: handler, wantAddr: ":8080"},
 	}
 	// Exercise each case without starting a listener.
@@ -209,6 +213,7 @@ func TestRunContextInvalidInputs(t *testing.T) {
 	}{
 		{name: "nil context", handler: handler, wantErr: tserr.Empty("context")},
 		{name: "nil handler", ctx: ctx, wantErr: tserr.Empty("handler")},
+		{name: "nil HandlerFunc", ctx: ctx, handler: http.HandlerFunc(nil), wantErr: tserr.Empty("handler")},
 		{name: "invalid option", ctx: ctx, handler: handler, opts: []lpsrv.Option{lpsrv.WithName(" ")}, wantErr: tserr.Empty("server name")},
 	}
 	// Run serially because the subtests replace the listener seam.
@@ -235,6 +240,70 @@ func TestRunContextInvalidInputs(t *testing.T) {
 			checkServerInputError(t, "RunContext", err, tt.wantErr)
 		})
 	}
+}
+
+// TestRunContextAlreadyDone verifies that a completed context never starts the listener.
+func TestRunContextAlreadyDone(t *testing.T) {
+	// Cover cancellation and an expired deadline without waiting on a timer.
+	tests := []struct {
+		name string          // The subtest name.
+		ctx  context.Context // The completed lifecycle context.
+	}{
+		{name: "canceled", ctx: canceledServerContext()},
+		{name: "expired deadline", ctx: expiredServerContext(t)},
+	}
+	// Run serially because each case replaces lifecycle seams.
+	for _, tt := range tests {
+		// Verify one completed context without opening a socket.
+		t.Run(tt.name, func(t *testing.T) {
+			// Track attempts to start the listener.
+			var listened atomic.Bool
+			// Replace the listener so a regression cannot bind a port.
+			t.Cleanup(lpsrv.SetListenAndServe(func(*http.Server) error {
+				// Record the unexpected attempt.
+				listened.Store(true)
+				// Return a clean exit without listening.
+				return http.ErrServerClosed
+			}))
+			// Reject shutdown calls when no listener should have started.
+			t.Cleanup(lpsrv.SetShutdownServer(func(context.Context, *http.Server) error {
+				// Report the unexpected shutdown attempt.
+				t.Error("RunContext attempted shutdown for a completed context")
+				// Return successfully so any listener result is collected.
+				return nil
+			}))
+			// Require a clean return before any lifecycle work.
+			if err := lpsrv.RunContext(tt.ctx, http.NotFoundHandler()); err != nil {
+				// Report an unexpected startup error.
+				t.Error(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "RunContext", Err: err}))
+			}
+			// Check that the listener was never invoked.
+			if listened.Load() {
+				// Report the unexpected startup attempt.
+				t.Error("RunContext invoked the listener for a completed context")
+			}
+		})
+	}
+}
+
+// canceledServerContext returns an already-canceled lifecycle context.
+func canceledServerContext() context.Context {
+	// Create a context that can be canceled immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel it before returning it to the test.
+	cancel()
+	// Return the completed context.
+	return ctx
+}
+
+// expiredServerContext returns a context whose deadline has already passed.
+func expiredServerContext(t *testing.T) context.Context {
+	// Create a context with an immediately expired deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 0)
+	// Release any associated resources after the test.
+	t.Cleanup(cancel)
+	// Return the expired context.
+	return ctx
 }
 
 // checkServerInputError verifies that got has the expected validation diagnostic.
@@ -337,12 +406,8 @@ func TestRunSignalLifecycle(t *testing.T) {
 				// Report an incorrect number of signal subscription releases.
 				t.Errorf("signal stop called %d times, want 1", stops)
 			}
-			// Expect a drain only after simulated signal delivery.
-			wantShutdowns := 0
 			// Check the outcome of the signal-driven path separately from startup failure.
 			if tt.wantErr == nil {
-				// Require one graceful shutdown after a signal.
-				wantShutdowns = 1
 				// Reject errors from the successful mock lifecycle.
 				if err != nil {
 					// Report the unexpected lifecycle error.
@@ -352,10 +417,10 @@ func TestRunSignalLifecycle(t *testing.T) {
 				// Report a missing or incorrect startup failure.
 				t.Errorf("Run error = %v, want it to wrap %v", err, tt.wantErr)
 			}
-			// Verify whether Run entered graceful shutdown.
-			if shutdowns != wantShutdowns {
-				// Report a missing or unexpected drain attempt.
-				t.Errorf("Shutdown called %d times, want %d", shutdowns, wantShutdowns)
+			// Require one drain after either a signal or an unexpected listener exit.
+			if shutdowns != 1 {
+				// Report a missing or repeated drain attempt.
+				t.Errorf("Shutdown called %d times, want 1", shutdowns)
 			}
 		})
 	}
@@ -431,6 +496,8 @@ func TestRunContextListenerExit(t *testing.T) {
 
 // TestRunContextForcedShutdown verifies that only shutdown timeouts trigger forced closure.
 func TestRunContextForcedShutdown(t *testing.T) {
+	// Identify unexpected listener exits independently of shutdown failures.
+	listenerErr := errors.New("unexpected listener exit")
 	// Simulate a non-timeout shutdown failure and a failure to force-close connections.
 	shutdownErr := errors.New("listener close failed during shutdown")
 	// Use a distinct error to verify that it does not replace the timeout.
@@ -438,6 +505,7 @@ func TestRunContextForcedShutdown(t *testing.T) {
 	// Cover successful shutdown, timeouts with and without close failures, and other errors.
 	tests := []struct {
 		name        string // The subtest name.
+		listenerErr error  // The unexpected listener error, or nil for cancellation.
 		shutdownErr error  // The error returned by graceful shutdown.
 		closeErr    error  // The error returned by forced shutdown.
 		wantCloses  int    // The expected number of forced close calls.
@@ -446,6 +514,9 @@ func TestRunContextForcedShutdown(t *testing.T) {
 		{name: "shutdown timeout", shutdownErr: context.DeadlineExceeded, wantCloses: 1},
 		{name: "wrapped timeout with close failure", shutdownErr: fmt.Errorf("drain: %w", context.DeadlineExceeded), closeErr: closeErr, wantCloses: 1},
 		{name: "other shutdown failure", shutdownErr: shutdownErr},
+		{name: "listener failure drains successfully", listenerErr: listenerErr},
+		{name: "listener failure with drain timeout and close failure", listenerErr: listenerErr, shutdownErr: context.DeadlineExceeded, closeErr: closeErr, wantCloses: 1},
+		{name: "listener failure with other shutdown failure", listenerErr: listenerErr, shutdownErr: shutdownErr},
 	}
 	// Exercise each outcome without binding a network socket.
 	for _, tt := range tests {
@@ -461,6 +532,11 @@ func TestRunContextForcedShutdown(t *testing.T) {
 			shutdownStarted := make(chan struct{})
 			// Cancel from the listener so its seam has been read before cleanup can restore it.
 			t.Cleanup(lpsrv.SetListenAndServe(func(*http.Server) error {
+				// Return the unexpected result without canceling in listener-first cases.
+				if tt.listenerErr != nil {
+					// Let the listener error trigger shutdown directly.
+					return tt.listenerErr
+				}
 				// Trigger graceful shutdown once the mock listener starts.
 				cancel()
 				// Wait for graceful shutdown before reporting listener closure.
@@ -471,7 +547,12 @@ func TestRunContextForcedShutdown(t *testing.T) {
 			// Record which server was passed to graceful shutdown.
 			var shuttingDown *http.Server
 			// Script the outcome of graceful shutdown.
-			t.Cleanup(lpsrv.SetShutdownServer(func(_ context.Context, srv *http.Server) error {
+			t.Cleanup(lpsrv.SetShutdownServer(func(ctx context.Context, srv *http.Server) error {
+				// Require a bounded drain on both shutdown paths.
+				if _, ok := ctx.Deadline(); !ok {
+					// Report a missing shutdown deadline.
+					t.Error("Shutdown context has no deadline")
+				}
 				// Track the server so forced closure can be checked against it.
 				shuttingDown = srv
 				// Release the listener now that shutdown has started.
@@ -495,13 +576,23 @@ func TestRunContextForcedShutdown(t *testing.T) {
 			}))
 			// Run the lifecycle with a handler that the mock listener never invokes.
 			err := lpsrv.RunContext(ctx, http.NotFoundHandler())
+			// Require a graceful shutdown attempt before RunContext returns.
+			if shuttingDown == nil {
+				// Report the missing shutdown attempt.
+				t.Error(tserr.NilFailed("server passed to Shutdown"))
+			}
+			// Require the listener failure even when cleanup also fails.
+			if tt.listenerErr != nil && !errors.Is(err, tt.listenerErr) {
+				// Report the missing listener cause.
+				t.Errorf("RunContext error = %v, want it to wrap %v", err, tt.listenerErr)
+			}
 			// Check that only timeouts force the server closed.
 			if closes != tt.wantCloses {
 				// Report the actual and expected number of forced close attempts.
 				t.Errorf("Close called %d times, want %d", closes, tt.wantCloses)
 			}
 			// Fail on an unexpected shutdown error in the successful case.
-			if tt.shutdownErr == nil && err != nil {
+			if tt.listenerErr == nil && tt.shutdownErr == nil && err != nil {
 				// Report the error that prevented graceful shutdown.
 				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "RunContext", Err: err}))
 			}
@@ -518,6 +609,80 @@ func TestRunContextForcedShutdown(t *testing.T) {
 					t.Errorf("RunContext error = %v, want it to wrap %v", err, tt.shutdownErr)
 				}
 			}
+		})
+	}
+}
+
+// TestRunContextConcurrentFailures verifies that failed shutdown preserves a reported listener failure without waiting for a pending result.
+func TestRunContextConcurrentFailures(t *testing.T) {
+	// Use a distinct cause to identify the listener failure.
+	listenerErr := errors.New("listener failed during shutdown")
+	// Cover both a published result and one that is still pending when shutdown fails.
+	tests := []struct {
+		name           string // The subtest name.
+		listenerExited bool   // Whether the listener reports its failure before shutdown returns.
+	}{
+		{name: "reported listener failure", listenerExited: true},
+		{name: "pending listener result"},
+	}
+	// Run serially because the cases replace package-level lifecycle seams.
+	for _, tt := range tests {
+		// Exercise one ordering of listener exit and shutdown failure.
+		t.Run(tt.name, func(t *testing.T) {
+			// Set a predictable address without binding a socket.
+			t.Setenv("PORT", "8080")
+			// Control listener scheduling without sleeps or real network activity.
+			synctest.Test(t, func(t *testing.T) {
+				// Let the fake listener cancel the lifecycle before reporting a result.
+				ctx, cancel := context.WithCancel(context.Background())
+				// Release the lifecycle resources when the case finishes.
+				defer cancel()
+				// Hold the listener until the test permits it to exit.
+				listenerMayExit := make(chan struct{})
+				// Release a pending listener only after RunContext returns.
+				if !tt.listenerExited {
+					// Let the bubble join the listener after the assertions finish.
+					defer close(listenerMayExit)
+				}
+				// Replace the listener with a cancellation followed by a failure.
+				t.Cleanup(lpsrv.SetListenAndServe(func(*http.Server) error {
+					// Make cancellation the only ready trigger for shutdown.
+					cancel()
+					// Wait until the test allows the error to be reported.
+					<-listenerMayExit
+					// Report the distinct listener failure.
+					return listenerErr
+				}))
+				// Simulate a shutdown failure after optionally letting the listener exit.
+				t.Cleanup(lpsrv.SetShutdownServer(func(context.Context, *http.Server) error {
+					// Publish the listener error before returning in the reported case.
+					if tt.listenerExited {
+						// Release the listener to report its failure.
+						close(listenerMayExit)
+						// Wait for the listener goroutine to send its buffered result and exit.
+						synctest.Wait()
+					}
+					// Simulate reaching the drain deadline.
+					return context.DeadlineExceeded
+				}))
+				// Replace forced closure without releasing a pending listener.
+				t.Cleanup(lpsrv.SetCloseServer(func(*http.Server) error {
+					// Report successful forced closure.
+					return nil
+				}))
+				// Run the lifecycle and check both error causes.
+				err := lpsrv.RunContext(ctx, http.NotFoundHandler())
+				// Require the shutdown timeout in both cases.
+				if !errors.Is(err, context.DeadlineExceeded) {
+					// Report the missing shutdown timeout.
+					t.Errorf("RunContext error = %v, want it to wrap %v", err, context.DeadlineExceeded)
+				}
+				// Require the listener cause only if it was already reported.
+				if got := errors.Is(err, listenerErr); got != tt.listenerExited {
+					// Report whether the listener cause was unexpectedly lost or included.
+					t.Errorf("RunContext error = %v, wraps listener failure = %t, want %t", err, got, tt.listenerExited)
+				}
+			})
 		})
 	}
 }
