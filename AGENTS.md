@@ -1,83 +1,83 @@
 # Engineering & AI Collaboration Guidelines
 
-This repository is developed using AI-assisted engineering with strict human oversight. A high bar for stability, extensive test coverage, and code hardening is maintained.
+## Architecture and scope
 
----
+`lpsrv` is a small, domain-agnostic `net/http` toolkit for Cloud Run and other
+HTTP services, not an application or a framework. See the [package comment](doc.go)
+and [README examples](README.md#getting-started).
 
-## 🎯 Architecture & Intent
-- **Context:** Minimal, highly encapsulated Go library (`package lpsrv`) providing
-  composable `net/http` server primitives, hardened middleware, strict
-  size-bounded JSON codecs, health probes, and Google Cloud Run lifecycle
-  management.
-- **Role:** Consumed by downstream Cloud Run microservices (particularly
-  long-running AI services and data APIs) so service packages only wire domain
-  handlers instead of duplicating transport, authentication, JSON validation,
-  and graceful-shutdown boilerplate.
-- **Frameworks:** Pure Go standard library and thorsphere foundational packages
-  (`tserr`, `tslog`). Keep dependencies to an absolute minimum, no third-party
-  HTTP routers or web frameworks.
-- **Configuration:** Twelve-factor app principles. Core middleware, handlers,
-  and codecs accept explicit parameters and functional options; only top-level
-  Cloud Run lifecycle entrypoints (`Run` / `RunContext`) read environment
-  variables (`os.Getenv`) such as `PORT` or `API_TOKEN`.
+| File | Responsibility |
+| --- | --- |
+| [`doc.go`](doc.go) | Package overview and public contracts. |
+| [`server.go`](server.go) | Environment and address resolution, server construction, and lifecycle. |
+| [`options.go`](options.go) | Server defaults, functional options, and validation. |
+| [`handler.go`](handler.go) | Health probes, method guards, error responses, and request deadlines. |
+| [`auth.go`](auth.go) | Bearer token validation and authentication middleware. |
+| [`json.go`](json.go) | Bounded JSON decoding and buffered responses. |
+| [`export_test.go`](export_test.go) | Test-only bridges and lifecycle seams. |
 
-## 🤖 AI Agent Instructions
-When generating code, refactoring, or planning tasks, you MUST adhere to these technical constraints:
-
-### 1. Package Scope, HTTP Hardening & Cloud Run Constraints
-`lpsrv` is a domain-agnostic HTTP server toolkit library, not an application binary or an opaque framework.
-
-**a) Library & API Design**
-- **Standard `net/http` Composability:** Built around standard `http.Handler`
-  and `http.HandlerFunc` so downstream services can test handlers directly with
-  `net/http/httptest` without starting a listener.
-- **Domain Agnosticism:** `lpsrv` MUST NOT contain service-specific business
-  logic, AI provider SDKs, storage drivers, or domain environment variables
-  (e.g., model names or database DSNs). No binaries under `cmd/` unless
+- Compose standard `http.Handler` and `http.HandlerFunc` values. Prefer the Go
+  standard library and existing thorsphere packages (`tserr`, `tslog`); do not
+  add third-party routers or frameworks.
+- Keep domain logic, provider SDKs, storage drivers, and domain-specific
+  environment variables in downstream services. Do not add local persistence
+  or mutable cross-request global state. Add binaries under `cmd/` only when
   explicitly requested.
-- **Statelessness:** No local file persistence or mutable cross-request global
-  state.
+- Pass configuration explicitly to middleware, handlers, codecs, and
+  `NewHTTPServer`. Only the lifecycle reads `PORT` automatically. `RequireEnv`
+  is an explicit caller opt-in: it rejects missing or blank values and returns
+  nonblank values unchanged. The library does not read `API_TOKEN` automatically.
 
-**b) Cloud Run Lifecycle (`Run` / `RunContext`)**
-- **Port Binding:** Read and trim the `$PORT` environment variable, falling back
-  to `"8080"` with a `tslog.Warn` diagnostic when unset or whitespace-only.
-- **Signal Handling & Graceful Shutdown:** `Run` listens for `os.Interrupt` and
-  `syscall.SIGTERM` and delegates to `RunContext`. When the context is canceled,
-  stop accepting new connections and drain in-flight requests within a bounded
-  shutdown deadline (default `8s`, fitting inside Cloud Run's 10s `SIGTERM`
-  window).
-- **Deadline-Aware Socket Timeouts:** Always configure `ReadHeaderTimeout`,
-  `ReadTimeout`, `WriteTimeout`, and `IdleTimeout` on `http.Server`. `WriteTimeout`
-  MUST include a safety buffer above the configured per-request/handler timeout
-  so slow AI generations can fail cleanly before the TCP socket is reset.
+## Cloud Run lifecycle and deadlines
 
-**c) HTTP & Security Hardening**
-- **Bearer Authentication:** Reject configured tokens outside the RFC 6750 grammar,
-  compare fixed-length SHA-256 digests with `subtle.ConstantTimeCompare` to
-  prevent both content and length timing leaks, and set `WWW-Authenticate: Bearer`
-  per RFC 6750 on `401 Unauthorized` responses.
-- **Strict Bounded JSON Decoding:** Bound request bodies with
-  `http.MaxBytesReader` (mapping `*http.MaxBytesError` to `413 Request Entity
-  Too Large` via `tserr.TooLarge`), call `DisallowUnknownFields()`, and verify
-  no trailing tokens follow the decoded JSON value (`io.EOF` check).
-- **Buffered JSON Encoding & Safe 500s:** Marshal response payloads in memory
-  before writing status headers so marshaling failures can cleanly return `500`.
-  Log server errors via `tslog.Error` and avoid leaking sensitive upstream
-  internals in `500` response bodies unless explicitly intended.
-- **RFC 9110 Semantics:** Health probe handlers MUST support both `GET` and
-  `HEAD` (omitting the response body on `HEAD`). Every `405 Method Not Allowed`
-  response MUST set the `Allow` header before calling `http.Error` with
-  `tserr.MethodNotAllowed`.
+- `NewHTTPServer` configures a server at an explicit address without opening a
+  listener. The caller owns startup and shutdown.
+- `Run` handles `os.Interrupt` and `syscall.SIGTERM` and delegates to `RunContext`.
+  Preserve `PORT` trimming, support for an optional leading colon, and the
+  `tslog.Warn` fallback to `8080` when the port is absent, blank, or a bare `:`.
+- On cancellation, stop accepting connections and drain requests within the
+  configured shutdown timeout (default `8s`, inside Cloud Run's `10s`
+  termination window). If draining reaches its deadline, force-close active
+  connections and preserve the shutdown error even if closing fails. A
+  successful drain must not hide a listener failure.
+- Always configure `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, and
+  `IdleTimeout`. Derive `WriteTimeout` from the request timeout plus a positive
+  buffer and reject overflow. This gives handlers time to write an error after
+  their request deadline. Request deadlines are cooperative: preserve earlier
+  parent deadlines and do not interrupt handlers or write timeout responses.
 
-### 2. Quality & Hardening Standards
-- **Testing:** Every new feature or package function requires table-driven Unit Tests. Target >85% coverage. Error-presence assertions use tserr.NilFailed/NilExpected/Empty; value mismatches use tserr.EqualStr for strings and plain t.Errorf for composite values.
-- **Error Handling:** Explicit, idiomatic Go error handling. Do not panic. Wrap errors contextually where appropriate. Use the `tserr` package for error handling.
-- **Code Formatting:** Use `gofmt` to format Go code.
-- **Logging:** Structured JSON logging to stdout (GCP Cloud Logging compatible) via `tslog`.
+## HTTP and security invariants
 
-### 3. Coding Style (match the existing codebase exactly)
-- **File header:** Every `.go` file starts with the thorsphere copyright
-  notice (FSL-1.1-ALv2, see any existing file) followed by the package clause.
+- **Bearer auth:** Validate configured tokens against RFC 6750 and fail closed.
+  Reject missing or duplicate `Authorization` values; preserve the
+  case-insensitive scheme and ASCII space separator. Precompute the configured
+  SHA-256 digest and compare it with the supplied token's digest using
+  `subtle.ConstantTimeCompare`. Do not compare raw tokens: differing slice
+  lengths return immediately. Send `WWW-Authenticate: Bearer` on auth `401`s.
+- **JSON decoding:** Use `http.MaxBytesReader` with a positive limit, map a
+  detected `*http.MaxBytesError` to `413` via `tserr.TooLarge`, reject unknown
+  struct fields with `DisallowUnknownFields`, and require `io.EOF` after one
+  value. Do not drain invalid bodies merely to determine their full size.
+- **JSON responses:** Marshal into memory before committing the intended HTTP
+  status so encoding failures can still return a sanitized `500`. Preserve the
+  body and framing rules for `HEAD`, `204`, `205`, `304`, and successful
+  `CONNECT`; for `HEAD`, still check marshalability when the status permits a
+  body.
+- **HTTP errors and probes:** Serve health probes on `GET` and on `HEAD` without
+  a body. Set `Allow` before writing a `405` via `tserr.MethodNotAllowed`.
+  `WriteError` does not infer `Allow` or `WWW-Authenticate`; callers must set
+  the appropriate header before using it for `405` or `401`. Log server errors
+  with `tslog.Error` and return only standard status text for `5xx` responses.
+
+## Quality and coding style
+
+- **Errors:** Check every returned error and do not panic. Use the appropriate
+  `tserr` constructor and wrap errors with context where appropriate.
+- **Formatting and logging:** Format Go code with `gofmt`. Use `tslog` for
+  structured JSON logging to stdout compatible with Google Cloud Logging.
+- **File header:** Start every `.go` file with the thorsphere copyright notice
+  and `SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0`. Follow the
+  header in [`doc.go`](doc.go), including its reference to [`LICENSE.md`](LICENSE.md).
 - **Imports:** Precede the import block with `// Import packages` and annotate
   every import inline, e.g. `"strings" // Import the strings package for string manipulation.`
 - **Comments:** Doc comment on every declaration, functions (exported
@@ -109,59 +109,42 @@ When generating code, refactoring, or planning tasks, you MUST adhere to these t
   booleans. A comment that merely restates the function name or narrates
   implementation steps does not satisfy this rule — narration belongs on
   the atomic lines inside the body.
-- **Errors:** Check every returned error. Never panic. Wrap with the
-  appropriate `tserr` constructor.
-- **Tests:** External test package `lpsrv_test`. Bridge unexported
-  functions and seams via `export_test.go`. Unit tests must NOT open real
-  network sockets, depend on external binaries, or call remote services —
-  tests must pass in any environment (CI, Cloud Build, restricted sandboxes).
-  Route socket operations (`listenAndServe`, `shutdownServer`) and OS signal
-  hooks through package-level function-variable seams and swap them in tests
-  via `Set<Name>` helpers in `export_test.go`. Tests that mutate a global seam
+- **Tests:** Add table-driven unit tests for every new feature or package
+  function in the external test package `lpsrv_test`. Use `tserr.NilFailed`,
+  `tserr.NilExpected`, and `tserr.Empty` as appropriate for error assertions;
+  use `tserr.EqualStr` for string mismatches and `t.Errorf` for composite values.
+  Bridge unexported functions and seams via `export_test.go`. Unit tests must
+  not open real network sockets, depend on external binaries, or call remote
+  services.
+  Use the package-level lifecycle seams (`notifyContext`, `listenAndServe`,
+  `shutdownServer`, `closeServer`) through the `Set<Name>` helpers and register
+  their restore functions with `t.Cleanup`. Tests that mutate a global seam
   or call `t.Setenv` must not use `t.Parallel()`.
 
-### 4. Commands
-- Build: `go build ./...` — Test: `go test ./...` — Vet: `go vet ./...`
-- Format check: `gofmt -l .` (must output nothing)
-- Toolchain: latest Go toolchain (per `go.mod`)
+## Validation
 
-### 5. Commit Messages
+Use a Go toolchain that meets the minimum in [`go.mod`](go.mod). For Go changes,
+run the relevant checks:
+
+- Build: `go build ./...`
+- Test and measure coverage against the >85% target: `go test -cover ./...`
+- Vet: `go vet ./...`
+- Format: `gofmt -l .` (must produce no output)
+
+## Changes, commits, and review
+
+- Preserve exported signatures and observable behavior by default. In reviews,
+  recommend a breaking change only when the benefit justifies the migration
+  cost. Label it clearly, explain why, and give consumers migration steps.
+- Update affected definitions, tests, fixtures, Go documentation, and
+  [README examples](README.md) together.
 - Commits in this repository follow strict Conventional Commits:
   `<type>(<scope>)[!]: <imperative description>` with a header ≤72 characters,
-  a body wrapped at 72 characters explaining WHAT and WHY, and a
+  a mandatory parenthesized scope, a description of at least 3 characters,
+  a body wrapped at 72 characters explaining what changed and why, and a
   `BREAKING CHANGE:` footer when consumers must adapt.
-- **Scope is mandatory:** Every commit header MUST include a parenthesized
-  scope — never omit `(<scope>)`.
-- When a format or contract is defined in multiple coupled places, a change MUST be
-  applied to all of them in the same commit, never one side alone.
-- Description at least 3 characters.
-
-### 6. Deliberate Design Decisions — do NOT "fix" these
-- **SHA-256 digest before `subtle.ConstantTimeCompare` in Bearer auth:**
-  `subtle.ConstantTimeCompare` returns `0` immediately when slice lengths
-  differ, which leaks the length of `API_TOKEN` via timing. Parse the
-  case-insensitive Bearer scheme and its ASCII space separator, then hash both
-  the supplied and configured tokens with `sha256.Sum256` for a fixed 32-byte
-  constant-time comparison. Do not "simplify" this to direct
-  `ConstantTimeCompare` on raw strings/bytes or `==`.
-- **In-memory `json.Marshal` before writing HTTP headers:** Response JSON is
-  deliberately marshaled into a `[]byte` buffer before setting headers or
-  calling `w.WriteHeader`, rather than streaming with `json.NewEncoder(w).Encode`.
-  Streaming flushes `200 OK` on the first write, making it impossible to return
-  `500 Internal Server Error` if marshaling fails midway. Do not replace with
-  `json.NewEncoder(w)`.
-- **`WriteTimeout` derived with a buffer above the request timeout:** Long-running
-  AI handlers rely on per-request `context.WithTimeout` deadlines to cancel
-  upstream calls cleanly and write a structured error response. `http.Server.WriteTimeout`
-  must always remain strictly greater than the handler timeout; do not decouple
-  them or set a static short `WriteTimeout`.
-- **Function-variable seams instead of ephemeral `:0` sockets in tests:**
-  `listenAndServe` and `shutdownServer` are package-level seams swapped via
-  `export_test.go` so lifecycle, startup failures, and shutdown errors are
-  tested deterministically without binding ports. Do not replace these seams
-  with real `net.Listen("tcp", "127.0.0.1:0")` sockets in unit tests.
-
----
-
-## 🛠️ Human Review & Hardening Process
-*Every line of code generated by AI agents undergoes a mandatory human review, hardening loop, and optimization pass before being submitted to the repository. The review loop applies to the internal AI-assisted process; external contribution policy is governed by CONTRIBUTING.md*
+- When a format or contract is defined in multiple places, update all of them
+  in the same commit.
+- AI-generated code requires human review, hardening, and an optimization pass
+  before submission. This is the internal review process; external feedback
+  and contributions are governed by [`CONTRIBUTING.md`](CONTRIBUTING.md).
