@@ -35,11 +35,12 @@ and [README examples](README.md#getting-started).
 - `Run` handles `os.Interrupt` and `syscall.SIGTERM` and delegates to `RunContext`.
   Preserve `PORT` trimming, support for an optional leading colon, and the
   `tslog.Warn` fallback to `8080` when the port is absent, blank, or a bare `:`.
-- On cancellation, stop accepting connections and drain requests within the
-  configured shutdown timeout (default `8s`, inside Cloud Run's `10s`
+- On cancellation or unexpected listener exit, stop accepting connections and
+  drain requests within the configured shutdown timeout (default `8s`, inside Cloud Run's `10s`
   termination window). If draining reaches its deadline, force-close active
   connections and preserve the shutdown error even if closing fails. A
-  successful drain must not hide a listener failure.
+  successful drain must not hide a listener failure. If a listener failure
+  initiates draining, retain both the listener and shutdown errors if draining fails.
 - Always configure `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, and
   `IdleTimeout`. Derive `WriteTimeout` from the request timeout plus a positive
   buffer and reject overflow. This gives handlers time to write an error after
