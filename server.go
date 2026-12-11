@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -81,7 +83,7 @@ func RequireEnv(key string) (string, error) {
 }
 
 // resolveListenAddr returns the wildcard TCP listen address built from the PORT
-// environment variable, falling back to DefaultPort with a warning log when
+// environment variable, falling back to defaultPort with a warning log when
 // PORT is unset, whitespace-only, or a bare colon.
 func resolveListenAddr() string {
 	// Read and trim the listen port from the environment (Cloud Run injects PORT).
@@ -106,7 +108,7 @@ func resolveListenAddr() string {
 	return defaultHostPrefix + port
 }
 
-// newServerFromConfig returns an http.Server bound to addr with socket timeouts
+// newServerFromConfig returns an unstarted http.Server for addr with socket timeouts
 // from cfg and handler wrapped to apply the request context deadline.
 func newServerFromConfig(addr string, handler http.Handler, cfg *serverConfig) *http.Server {
 	// Construct the server with a deadline-bounded handler and a buffered WriteTimeout.
@@ -120,9 +122,10 @@ func newServerFromConfig(addr string, handler http.Handler, cfg *serverConfig) *
 	}
 }
 
-// NewHTTPServer returns an http.Server bound to addr and handler with a request
-// context deadline and hardened socket timeouts configured from opts,
-// or an error if addr is blank, handler is nil, or any option is invalid.
+// NewHTTPServer returns an unstarted http.Server for addr and handler, with a
+// request context deadline and socket timeouts configured from opts. It returns
+// an error if addr is blank, handler is a nil interface or a nil http.HandlerFunc,
+// or any option is invalid.
 func NewHTTPServer(addr string, handler http.Handler, opts ...Option) (*http.Server, error) {
 	// Trim surrounding whitespace from the target listen address.
 	trimmedAddr := strings.TrimSpace(addr)
@@ -132,7 +135,7 @@ func NewHTTPServer(addr string, handler http.Handler, opts ...Option) (*http.Ser
 		return nil, tserr.Empty("address")
 	}
 	// Reject a nil HTTP handler before building the server.
-	if handler == nil {
+	if isMissingHandler(handler) {
 		// Return an empty-handler error when handler is nil.
 		return nil, tserr.Empty("handler")
 	}
@@ -161,11 +164,17 @@ func Run(handler http.Handler, opts ...Option) error {
 
 // RunContext reads PORT from the environment, serves HTTP requests with handler
 // on all interfaces with request context deadlines and socket timeouts configured
-// from opts, and gracefully drains in-flight requests when ctx is canceled.
+// from opts, and gracefully drains in-flight requests when ctx is canceled or
+// the listener exits unexpectedly. If shutdown fails, the returned error also
+// retains any listener failure already reported when RunContext checks the
+// listener result; it does not wait for a pending result.
 // If the shutdown deadline expires before draining finishes, it force-closes
 // active HTTP connections and returns the shutdown error.
-// It returns an error if ctx is nil, handler is nil, any option is invalid,
-// the listener fails unexpectedly, or graceful shutdown fails.
+// If ctx is already done after input validation, RunContext returns nil
+// without starting the listener.
+// It returns an error if ctx is nil, handler is a nil interface or a nil
+// http.HandlerFunc, any option is invalid, the listener fails unexpectedly,
+// or graceful shutdown fails.
 func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error {
 	// Reject a nil context before starting any work.
 	if ctx == nil {
@@ -173,7 +182,7 @@ func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error
 		return tserr.Empty("context")
 	}
 	// Reject a nil HTTP handler before binding a listener.
-	if handler == nil {
+	if isMissingHandler(handler) {
 		// Return an empty-handler error when handler is nil.
 		return tserr.Empty("handler")
 	}
@@ -183,6 +192,11 @@ func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error
 	if err != nil {
 		// Return the option configuration failure.
 		return err
+	}
+	// Treat a canceled startup as a clean exit without binding a listener.
+	if ctx.Err() != nil {
+		// No server has started, so there is nothing to drain.
+		return nil
 	}
 	// Resolve the wildcard TCP listen address from PORT or DefaultPort.
 	serverAddr := resolveListenAddr()
@@ -211,14 +225,19 @@ func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error
 		// Report the listener failure with the operation and address.
 		listenerResult <- tserr.Op(&tserr.OpArgs{Op: "ListenAndServe", Fn: serverAddr, Err: err})
 	}()
+	// Retain a listener failure if it initiates shutdown.
+	var listenerErr error
 	// Wait until ctx is canceled or the listener exits.
 	select {
-	case err := <-listenerResult:
-		// Return the listener result if it exits before shutdown starts.
-		return err
+	case listenerErr = <-listenerResult:
+		// Preserve the clean return for an expected server closure.
+		if listenerErr == nil {
+			// No additional shutdown is needed on this path.
+			return nil
+		}
 	case <-ctx.Done():
 	}
-	// Log that graceful shutdown has started after context cancellation.
+	// Log that graceful shutdown has started.
 	tslog.Info("Shutting down server gracefully...")
 	// Bound the graceful shutdown duration so draining requests cannot hang indefinitely.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
@@ -234,8 +253,28 @@ func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error
 				tslog.Error(tserr.Op(&tserr.OpArgs{Op: "Close", Fn: serverAddr, Err: closeErr}))
 			}
 		}
-		// Return the wrapped shutdown failure when draining does not complete cleanly.
-		return tserr.Op(&tserr.OpArgs{Op: "Shutdown", Fn: serverAddr, Err: err})
+		// Add operation and address context to the shutdown failure.
+		shutdownErr := tserr.Op(&tserr.OpArgs{Op: "Shutdown", Fn: serverAddr, Err: err})
+		// Check for a listener failure reported while cancellation-driven shutdown ran.
+		if listenerErr == nil {
+			// Do not wait for the listener after graceful shutdown has failed.
+			select {
+			case listenerErr = <-listenerResult:
+			default:
+			}
+		}
+		// Preserve both failures when the listener error is known.
+		if listenerErr != nil {
+			// Return the listener failure first, followed by the shutdown failure.
+			return errors.Join(listenerErr, shutdownErr)
+		}
+		// Return the shutdown failure when there is no known listener failure.
+		return shutdownErr
+	}
+	// Return the already-collected failure after draining an unexpected listener exit.
+	if listenerErr != nil {
+		// Preserve the listener error without waiting for another result.
+		return listenerErr
 	}
 	// Collect the listener result after shutdown so cancellation cannot hide a failure.
 	if err := <-listenerResult; err != nil {
