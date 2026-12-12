@@ -1,29 +1,41 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
-// Package lpsrv provides composable HTTP server primitives, hardened
-// middleware, strict size-bounded JSON codecs, health probes, and Google Cloud
-// Run lifecycle management built on standard net/http.
+// Package lpsrv provides composable [net/http] handlers and middleware,
+// size-bounded JSON decoding, and server lifecycle helpers for Google Cloud Run
+// and other HTTP services.
 //
 // # Key capabilities
 //
 //   - Bearer authentication: [ValidateBearerToken] checks RFC 6750 token
-//     syntax. [RequireBearerAuth] compares fixed-length SHA-256 digests in
-//     constant time and sends a Bearer challenge on unauthorized requests.
+//     syntax. [RequireBearerAuth] takes a caller-supplied token, compares
+//     fixed-length SHA-256 digests in constant time, and sends a Bearer
+//     challenge on unauthorized requests.
 //   - Probes, method guards, and deadlines: [HealthHandler] supports GET and
 //     HEAD, and [RequireMethod] sets Allow on 405 responses. [TimeoutMiddleware]
-//     sets a per-request context deadline; handlers must honor cancellation.
+//     sets a per-request context deadline without extending an earlier parent
+//     deadline. It neither interrupts handlers nor writes a timeout response;
+//     handlers must honor context cancellation.
 //   - Strict JSON codecs and error responses: [DecodeJSON] bounds request body
-//     sizes and rejects unknown fields and trailing data. [WriteJSON] buffers
-//     JSON before writing headers and returns a sanitized 500 on marshaling
-//     failure. [WriteError] uses standard HTTP status text for 5xx responses.
-//   - Server configuration and Cloud Run lifecycle: [NewHTTPServer] configures
-//     a server at an explicit address. [Option] values customize settings,
-//     including the buffer that keeps the socket write timeout above the
-//     configured request timeout. [Run] and [RunContext] listen on the port
-//     specified by PORT, defaulting to 8080 when unset or blank. [Run] handles
-//     SIGINT and SIGTERM; [RunContext] drains active requests on context
-//     cancellation and force-closes active connections if the drain deadline
-//     expires. [RequireEnv] reads a required, nonblank environment variable.
+//     sizes and rejects unknown struct fields and trailing data. [WriteJSON]
+//     marshals before committing the response status so a marshaling failure
+//     can produce a generic 500. [WriteError] passes through recognized 4xx
+//     statuses and sends a generic 500 for all other statuses.
+//   - Server configuration and lifecycle: [NewHTTPServer] configures a server
+//     at an explicit address without starting it. [Option] values customize
+//     settings, including the buffer that keeps the socket write timeout above
+//     the request timeout. [Run] and [RunContext] listen on all interfaces using
+//     PORT, defaulting to 8080 when unset, blank, or a bare colon. [Run] handles
+//     SIGINT and SIGTERM. [RunContext] drains active requests on context
+//     cancellation or unexpected listener exit and force-closes active
+//     connections if the drain deadline expires. It returns listener failures
+//     even if draining succeeds and preserves already-reported listener
+//     failures alongside shutdown errors.
+//
+// [RequireEnv] lets callers explicitly read a required environment variable.
+// It rejects unset or whitespace-only values and returns nonblank values
+// unchanged.
 package lpsrv
