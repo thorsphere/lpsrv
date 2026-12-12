@@ -1,6 +1,6 @@
 module github.com/thorsphere/lpsrv
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/thorsphere/tserr v1.22.0
