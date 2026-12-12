@@ -15,21 +15,23 @@ Go HTTP server toolkit for Cloud Run and other services that need configurable r
 
 ## Features
 
-- **Server lifecycle:** Bind to Cloud Run's `PORT`, handle shutdown signals, and drain active requests within a configurable deadline.
+- **Server lifecycle:** Bind to Cloud Run's `PORT` and drain active requests within a configurable deadline on cancellation or unexpected listener exit.
 - **Request deadlines and socket timeouts:** Keep the socket write timeout above the configured handler deadline so cooperative handlers have time to send an error response.
 - **Bearer authentication:** Validate RFC 6750 token syntax and compare fixed-length SHA-256 digests in constant time. Rejected requests receive `401` with `WWW-Authenticate: Bearer`.
 - **Health probes and method guards:** Serve `GET` and `HEAD` probes and advertise allowed methods on `405` responses.
-- **JSON and error responses:** Bound request bodies, reject unknown struct fields and trailing data, and buffer JSON before committing the HTTP status. `WriteError` logs server errors and sends only standard status text for `5xx` responses.
+- **JSON and error responses:** Bound request bodies, reject unknown struct fields and trailing data, and buffer JSON before committing the HTTP status. `WriteError` logs server errors and sends a generic `500 Internal Server Error` for every supplied `5xx` status.
 
 ---
 
 ## Getting started
 
-Use Go 1.27 or later (see [`go.mod`](go.mod)). From an existing Go module, add the dependency:
+Use Go 1.27 or later (see [`go.mod`](go.mod)). For a standalone demo, create an empty directory and run `go mod init example.com/lpsrv-demo` there. From that module, or an existing one, add the dependencies:
 
 ```sh
-go get github.com/thorsphere/lpsrv
+go get github.com/thorsphere/lpsrv github.com/thorsphere/tslog
 ```
+
+The `go get` command selects the latest tagged release by default. This README describes the current branch, which may include unreleased changes. See the [release notes](https://github.com/thorsphere/lpsrv/releases) for the version you install.
 
 Save the following as `main.go`. It exposes an unauthenticated health probe and protects a JSON endpoint with a bearer token. The example reads `API_TOKEN` explicitly; `lpsrv` does not read it automatically.
 
@@ -42,6 +44,7 @@ import (
 	"time"
 
 	"github.com/thorsphere/lpsrv"
+	"github.com/thorsphere/tslog"
 )
 
 func main() {
@@ -73,14 +76,20 @@ func echo(w http.ResponseWriter, r *http.Request) {
 	const maxBodyBytes = 4 << 10 // 4 KiB
 	payload, status, err := lpsrv.DecodeJSON[message](w, r, maxBodyBytes)
 	if err != nil {
-		lpsrv.WriteError(w, status, err)
+		// Log the original error internally; send only the standard status text.
+		tslog.Error(err)
+		lpsrv.WriteError(w, status, nil)
 		return
 	}
 	lpsrv.WriteJSON(w, r, http.StatusOK, payload)
 }
 ```
 
-Set `API_TOKEN` in your shell to a token containing no whitespace and run `go run .`. With `PORT` unset, the server listens on port `8080`. From another shell (with the same token set), try:
+The example logs the original decode error server-side. Clients receive only
+the standard status text, with `400` for invalid JSON or `413` when the decoder
+detects that the body exceeds the limit.
+
+Export `API_TOKEN` with a disposable token for local testing (for example, `local-demo-token`), then run `go run .` from the directory containing `main.go`. With `PORT` unset, the server listens on all interfaces on port `8080`. Run the demo only on a trusted network. From another shell with `API_TOKEN` set to the same value, try:
 
 ```sh
 curl --fail http://localhost:8080/healthz
@@ -99,15 +108,24 @@ The probe returns `ok`, and the authenticated endpoint returns `{"text":"hello"}
 | API | Purpose |
 | --- | --- |
 | [`Run`](https://pkg.go.dev/github.com/thorsphere/lpsrv#Run) | Serve on `PORT` and shut down on `SIGINT` or `SIGTERM`. |
-| [`RunContext`](https://pkg.go.dev/github.com/thorsphere/lpsrv#RunContext) | Serve on `PORT` and shut down when the caller's context is canceled. |
+| [`RunContext`](https://pkg.go.dev/github.com/thorsphere/lpsrv#RunContext) | Serve on `PORT` and drain active requests on context cancellation or unexpected listener exit. If the context is already done after validation, return without opening a listener. |
 | [`NewHTTPServer`](https://pkg.go.dev/github.com/thorsphere/lpsrv#NewHTTPServer) | Configure an `http.Server` at an explicit address without starting it. The caller owns startup and shutdown. |
 | [`Option`](https://pkg.go.dev/github.com/thorsphere/lpsrv#Option) | Configure server settings; see the defaults below. |
 | [`RequireEnv`](https://pkg.go.dev/github.com/thorsphere/lpsrv#RequireEnv) | Read a required environment variable. Reject unset or whitespace-only values without trimming the returned value. |
 | [`ValidateBearerToken`](https://pkg.go.dev/github.com/thorsphere/lpsrv#ValidateBearerToken), [`RequireBearerAuth`](https://pkg.go.dev/github.com/thorsphere/lpsrv#RequireBearerAuth) | Validate token syntax at startup and protect an `http.Handler`. |
 | [`HealthHandler`](https://pkg.go.dev/github.com/thorsphere/lpsrv#HealthHandler), [`RequireMethod`](https://pkg.go.dev/github.com/thorsphere/lpsrv#RequireMethod) | Serve a `GET`/`HEAD` probe and reject unsupported methods with `405` and `Allow`. |
-| [`TimeoutMiddleware`](https://pkg.go.dev/github.com/thorsphere/lpsrv#TimeoutMiddleware) | Set a request context deadline when composing middleware independently of the server constructors. |
-| [`DecodeJSON`](https://pkg.go.dev/github.com/thorsphere/lpsrv#DecodeJSON) | Decode one JSON value with a positive byte limit. Return a status and error for the caller to handle, including `400` for invalid bodies and `413` when the read exceeds the limit. |
-| [`WriteJSON`](https://pkg.go.dev/github.com/thorsphere/lpsrv#WriteJSON), [`WriteError`](https://pkg.go.dev/github.com/thorsphere/lpsrv#WriteError) | Write buffered JSON or a plain-text HTTP error. `WriteJSON` omits bodies for `HEAD` and for statuses `204`, `205`, and `304`. |
+| [`TimeoutMiddleware`](https://pkg.go.dev/github.com/thorsphere/lpsrv#TimeoutMiddleware) | Set a cooperative request context deadline, using `30s` if the supplied timeout is nonpositive. An earlier parent deadline still applies. |
+| [`DecodeJSON`](https://pkg.go.dev/github.com/thorsphere/lpsrv#DecodeJSON) | Decode one JSON value. Return status `0` on success or a status and error for the caller to handle: `400` for an invalid body, `413` when decoding detects that the limit was exceeded, or `500` for a nonpositive limit. |
+| [`WriteJSON`](https://pkg.go.dev/github.com/thorsphere/lpsrv#WriteJSON) | Write buffered JSON. Omit bodies for `HEAD`, statuses `204`, `205`, and `304`, and successful `CONNECT` responses. It does not establish a tunnel. |
+| [`WriteError`](https://pkg.go.dev/github.com/thorsphere/lpsrv#WriteError) | Write a recognized `4xx` status with a client-safe error message, or standard status text if the error is nil. For every other status, log a non-nil error and send a generic `500`. Set `WWW-Authenticate` for `401` or `Allow` for `405` before calling it; `WriteError` does not set these headers. |
+
+`NewHTTPServer` and `RunContext` reject a nil handler interface or a nil
+`http.HandlerFunc` before starting a listener. Standalone `TimeoutMiddleware`
+logs the same configuration error internally and responds with a generic `500`.
+
+If graceful shutdown fails, `Run` and `RunContext` preserve both the shutdown
+error and any already-reported listener failure. Use `errors.Is` or `errors.As`
+to inspect the causes.
 
 ## Configuration and Cloud Run deployment
 
@@ -123,7 +141,7 @@ The probe returns `ok`, and the authenticated endpoint returns `{"text":"hello"}
 
 Duration options must be positive. `Run` and `RunContext` listen on all interfaces using `PORT`, falling back to `8080` with a warning if it is unset, blank, or a bare `:`. On Cloud Run, let the platform supply `PORT`, inject `API_TOKEN` from a secret if you use the example's authentication, and configure an HTTP probe at `/healthz` if needed.
 
-For long-running requests, configure both the Cloud Run request timeout and the library's request deadline. Leave enough time between those deadlines to send an error response before the platform times out. Keep the shutdown drain budget within Cloud Run's 10-second termination window; increasing the request deadline does not extend that window.
+For long-running requests, set `WithRequestTimeout` below the Cloud Run request timeout so your handler has time to respond before the platform times out. If clients also need more time to send the request body, adjust `WithReadTimeout` separately; increasing the request deadline does not change the socket read timeout. Keep the shutdown drain budget within Cloud Run's 10-second termination window; increasing the request deadline does not extend that window.
 
 ---
 
@@ -151,26 +169,15 @@ For long-running requests, configure both the Cloud Run request timeout and the 
 
 ## ⚖️ License & Commercial Usage
 
-Copyright (c) 2026 thorsphere. All rights reserved.
+Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
 
-This project is licensed under the **Functional Source License v1.1 (FSL-1.1-ALv2)**. 
-
-* The use, modification, and redistribution of this Go package is completely free for private, educational, non-commercial, and internal purposes. 
-* If you are a company or institution looking to use this package in a commercial product, service, or business environment, you must secure a commercial license.
-* Each version of this software automatically converts to the fully open-source Apache License, Version 2.0 on the second anniversary of its release.
-
-For full details, please see the [LICENSE](LICENSE.md) file.
+This project is publicly available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (`PolyForm-Noncommercial-1.0.0`). That license permits noncommercial purposes and certain uses by qualifying organizations. If your intended use is not permitted by the public license, contact thorsphere for a separate license.
 
 ### 💼 Commercial Licensing & Inquiries
 
-To purchase a commercial license or discuss support options, please reach out directly:
+To purchase a commercial license or discuss custom terms, please reach out directly:
 
-* 📩 **Contact:** business at thorsphere dot com
-* 💬 **Response Time:** Usually within a couple of business days.
+- 📩 **Contact:** business at thorsphere dot com
+- 💬 **Response Time:** Usually within a couple of business days.
 
 *Please include your company name and a brief overview of your use case so I can provide the right licensing details.*
-
-
-
-
-
