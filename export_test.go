@@ -1,6 +1,8 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
 
 package lpsrv
 
@@ -12,7 +14,9 @@ import (
 	"time"     // Import the time package for the resolved shutdown timeout.
 )
 
-// SetNotifyContext replaces the signal subscription seam and returns a function to restore it.
+// SetNotifyContext replaces the signal subscription seam and returns a function
+// that restores the previous value. Register the restore function with t.Cleanup
+// and do not use this setter in parallel tests: it changes package-wide state.
 func SetNotifyContext(fn func(context.Context, ...os.Signal) (context.Context, context.CancelFunc)) func() {
 	// Keep the original signal subscription for test cleanup.
 	previous := notifyContext
@@ -25,7 +29,9 @@ func SetNotifyContext(fn func(context.Context, ...os.Signal) (context.Context, c
 	}
 }
 
-// SetListenAndServe replaces the listener seam and returns a function to restore it.
+// SetListenAndServe replaces the listener seam and returns a function that
+// restores the previous value. Register the restore function with t.Cleanup
+// and do not use this setter in parallel tests: it changes package-wide state.
 func SetListenAndServe(fn func(*http.Server) error) func() {
 	// Keep the original listener for test cleanup.
 	previous := listenAndServe
@@ -38,7 +44,9 @@ func SetListenAndServe(fn func(*http.Server) error) func() {
 	}
 }
 
-// SetShutdownServer replaces the graceful shutdown seam and returns a function to restore it.
+// SetShutdownServer replaces the graceful shutdown seam and returns a function
+// that restores the previous value. Register the restore function with t.Cleanup
+// and do not use this setter in parallel tests: it changes package-wide state.
 func SetShutdownServer(fn func(context.Context, *http.Server) error) func() {
 	// Keep the original graceful shutdown for test cleanup.
 	previous := shutdownServer
@@ -51,7 +59,9 @@ func SetShutdownServer(fn func(context.Context, *http.Server) error) func() {
 	}
 }
 
-// SetCloseServer replaces the forced shutdown seam and returns a function to restore it.
+// SetCloseServer replaces the forced shutdown seam and returns a function that
+// restores the previous value. Register the restore function with t.Cleanup
+// and do not use this setter in parallel tests: it changes package-wide state.
 func SetCloseServer(fn func(*http.Server) error) func() {
 	// Keep the original forced shutdown for test cleanup.
 	previous := closeServer
