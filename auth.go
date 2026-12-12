@@ -35,8 +35,9 @@ func ValidateBearerToken(tok string) error {
 	body := strings.TrimRight(tok, "=")
 	// Reject padding-only tokens and characters outside the RFC 6750 alphabet.
 	if body == "" || strings.ContainsFunc(body, func(c rune) bool {
-		// Accept only ASCII letters, digits, and the explicitly permitted punctuation.
-		return !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~+/", c))
+		// Flag runes outside all permitted ASCII ranges and punctuation.
+		return (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') &&
+			(c < '0' || c > '9') && !strings.ContainsRune("-._~+/", c)
 	}) {
 		// Describe the format error without including the configured secret.
 		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "token", Detail: "must follow the RFC 6750 bearer token grammar"})
