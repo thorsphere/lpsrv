@@ -20,6 +20,44 @@ import (
 	"github.com/thorsphere/tserr" // Import the tserr package for assertion errors.
 )
 
+// nilReceiverHandler is a custom http.Handler whose ServeHTTP accepts a nil receiver.
+type nilReceiverHandler struct{}
+
+// ServeHTTP satisfies http.Handler even when called on a nil pointer receiver.
+func (*nilReceiverHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	// Write a status code without dereferencing the receiver.
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// TestIsMissingHandler verifies that nil interfaces and nil http.HandlerFunc values are detected while other handlers are accepted.
+func TestIsMissingHandler(t *testing.T) {
+	// Declare a typed nil custom handler to verify it is not treated as missing.
+	var nilCustom *nilReceiverHandler
+	// Define cases covering nil interfaces, nil and non-nil HandlerFunc, and custom handlers.
+	tests := []struct {
+		name    string       // The subtest name.
+		handler http.Handler // The handler inspected by IsMissingHandler.
+		want    bool         // Whether IsMissingHandler should report the handler as missing.
+	}{
+		{name: "nil interface", want: true},
+		{name: "nil HandlerFunc", handler: http.HandlerFunc(nil), want: true},
+		{name: "non-nil HandlerFunc", handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})},
+		{name: "custom handler with nil pointer receiver", handler: nilCustom},
+		{name: "custom handler with non-nil pointer receiver", handler: &nilReceiverHandler{}},
+	}
+	// Check each handler form independently.
+	for _, tt := range tests {
+		// Compare the reported result against the expected missing status.
+		t.Run(tt.name, func(t *testing.T) {
+			// Evaluate IsMissingHandler on the case's handler value.
+			if got := lpsrv.IsMissingHandler(tt.handler); got != tt.want {
+				// Report the unexpected boolean result.
+				t.Errorf("IsMissingHandler = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestRequireMethodAllow verifies that a matching method leaves the response untouched and every rejection commits Allow.
 func TestRequireMethodAllow(t *testing.T) {
 	// Define cases for matching requests and empty or populated permitted sets.
