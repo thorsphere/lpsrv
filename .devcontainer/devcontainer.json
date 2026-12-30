@@ -1,5 +1,8 @@
 {
   "name": "Go Dev Environment",
+  "remoteEnv": {
+    "GOROOT": ""
+  },
   "customizations": {
     "codespaces": {
       "repositories": {
