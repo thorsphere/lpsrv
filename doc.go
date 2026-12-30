@@ -15,10 +15,21 @@
 //     fixed-length SHA-256 digests in constant time, and sends a Bearer
 //     challenge on unauthorized requests.
 //   - Probes, method guards, and deadlines: [HealthHandler] supports GET and
-//     HEAD, and [RequireMethod] sets Allow on 405 responses. [TimeoutMiddleware]
-//     sets a per-request context deadline without extending an earlier parent
-//     deadline. It neither interrupts handlers nor writes a timeout response;
-//     handlers must honor context cancellation.
+//     HEAD, [RequireMethod] sets Allow on 405 responses, and [IsMissingHandler]
+//     detects nil interfaces and nil [http.HandlerFunc] values.
+//     [TimeoutMiddleware] sets a per-request context deadline without extending
+//     an earlier parent deadline. It neither interrupts handlers nor writes a
+//     timeout response; handlers must honor context cancellation.
+//   - Security headers and same-origin CSRF protection: [SetSecurityHeaders]
+//     applies baseline browser security headers including [DefaultHSTS].
+//     [IsSameOriginRequest] validates Fetch Metadata and Origin headers under
+//     [SameOriginConfig], failing closed on missing, duplicate, or invalid
+//     headers. [RequireSameOrigin] applies security headers and enforces
+//     same-origin checks, responding with 403 Forbidden on failure.
+//   - Sanitized URL and origin validation: [ValidateEndpointURL] validates
+//     absolute HTTPS (or explicit loopback HTTP) endpoint URLs without mutating
+//     input. [ParseOrigin] and [ParseServiceOrigin] validate and canonicalize
+//     origins without including raw inputs or parser errors in returned errors.
 //   - Strict JSON codecs and error responses: [DecodeJSON] bounds request body
 //     sizes and rejects unknown struct fields and trailing data. [WriteJSON]
 //     marshals before committing the response status so a marshaling failure
