@@ -71,10 +71,8 @@ func RequireBearerAuth(tok string, next http.Handler) http.Handler {
 	}
 	// Precompute the SHA-256 digest of the configured token.
 	expectedHash := sha256.Sum256([]byte(tok))
-	// Check for a HandlerFunc whose nil value would be hidden by the interface.
-	handlerFunc, isHandlerFunc := next.(http.HandlerFunc)
-	// Treat both forms of nil as a missing downstream handler.
-	missingHandler := next == nil || (isHandlerFunc && handlerFunc == nil)
+	// Check the downstream handler once before serving requests.
+	missingHandler := IsMissingHandler(next)
 	// Return an http.HandlerFunc that enforces bearer authentication on each request.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Read all Authorization header values to detect missing or duplicate headers.
