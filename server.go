@@ -135,7 +135,7 @@ func NewHTTPServer(addr string, handler http.Handler, opts ...Option) (*http.Ser
 		return nil, tserr.Empty("address")
 	}
 	// Reject a nil HTTP handler before building the server.
-	if isMissingHandler(handler) {
+	if IsMissingHandler(handler) {
 		// Return an empty-handler error when handler is nil.
 		return nil, tserr.Empty("handler")
 	}
@@ -182,7 +182,7 @@ func RunContext(ctx context.Context, handler http.Handler, opts ...Option) error
 		return tserr.Empty("context")
 	}
 	// Reject a nil HTTP handler before binding a listener.
-	if isMissingHandler(handler) {
+	if IsMissingHandler(handler) {
 		// Return an empty-handler error when handler is nil.
 		return tserr.Empty("handler")
 	}
