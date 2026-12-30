@@ -170,8 +170,8 @@ func WriteError(w http.ResponseWriter, status int, err error) {
 	http.Error(w, msg, status)
 }
 
-// isMissingHandler reports whether handler is a nil interface or a nil http.HandlerFunc.
-func isMissingHandler(handler http.Handler) bool {
+// IsMissingHandler reports whether handler is a nil interface or a nil http.HandlerFunc.
+func IsMissingHandler(handler http.Handler) bool {
 	// Detect a nil HandlerFunc even when it is wrapped in a non-nil interface.
 	handlerFunc, isHandlerFunc := handler.(http.HandlerFunc)
 	// Leave other handler types alone because their methods may accept nil receivers.
@@ -191,7 +191,7 @@ func TimeoutMiddleware(timeout time.Duration, next http.Handler) http.Handler {
 		timeout = defaultRequestTimeout
 	}
 	// Check the downstream handler once before serving requests.
-	missingHandler := isMissingHandler(next)
+	missingHandler := IsMissingHandler(next)
 	// Return an http.HandlerFunc that attaches a bounded context to each request.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Guard against dispatching to a missing downstream handler.
