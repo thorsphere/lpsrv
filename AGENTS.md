@@ -11,8 +11,10 @@ and [README examples](README.md#getting-started).
 | [`doc.go`](doc.go) | Package overview and public contracts. |
 | [`server.go`](server.go) | Environment and address resolution, server construction, and lifecycle. |
 | [`options.go`](options.go) | Server defaults, functional options, and validation. |
-| [`handler.go`](handler.go) | Health probes, method guards, error responses, and request deadlines. |
+| [`handler.go`](handler.go) | Health probes, method guards, handler checks, error responses, and request deadlines. |
 | [`auth.go`](auth.go) | Bearer token validation and authentication middleware. |
+| [`security.go`](security.go) | Baseline browser security headers and same-origin CSRF protection. |
+| [`url.go`](url.go) | Sanitized endpoint URL and origin validation. |
 | [`json.go`](json.go) | Bounded JSON decoding and buffered responses. |
 | [`export_test.go`](export_test.go) | Test-only bridges and lifecycle seams. |
 
@@ -77,6 +79,27 @@ and [README examples](README.md#getting-started).
   the appropriate header before using it for `405` or `401`. Log server errors
   with `tslog.Error`. `WriteError` sends a generic `500 Internal Server Error`
   for every supplied `5xx` status; do not expose the original status or error.
+- **Security headers and same-origin CSRF:** `SetSecurityHeaders` applies all
+  six baseline headers (`Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`,
+  and `Strict-Transport-Security: DefaultHSTS`) and is a no-op on a nil writer.
+  `IsSameOriginRequest` fails closed on nil requests, invalid `AllowedOrigins`,
+  missing both `Sec-Fetch-Site` and `Origin`, duplicate `Sec-Fetch-Site` or
+  `Origin` headers, non-`same-origin` `Sec-Fetch-Site`, `Origin: null` without
+  `Sec-Fetch-Site: same-origin`, and `http` origins when `RequireHTTPS` or
+  `r.TLS != nil`. `RequireSameOrigin` rejects missing handlers via
+  `IsMissingHandler`, pre-validates `AllowedOrigins`, applies security headers,
+  and rejects failed checks with `403 Forbidden`.
+- **URL and origin validation:** `ValidateEndpointURL` does not trim or mutate
+  its input. Reject non-absolute or opaque URLs, empty hostnames, userinfo,
+  queries (including bare `?`), fragments (including bare `#`), ASCII spaces,
+  invalid TCP ports outside `1..65535` (including trailing `:`), and non-HTTPS
+  schemes except cleartext `http` on explicit loopback hosts (`localhost`,
+  `127.0.0.1`, `::1`, case-insensitive). `ParseOrigin` and `ParseServiceOrigin`
+  return canonical lowercase `scheme://host[:port]` strings; `ParseServiceOrigin`
+  trims at most one trailing `/` and enforces HTTPS-or-loopback. Never include
+  raw input URLs, origins, or `url.Parse` error text in returned errors.
 
 ## Quality and coding style
 
