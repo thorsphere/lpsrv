@@ -8,10 +8,12 @@ package lpsrv
 
 // Import packages
 import (
-	"encoding/json" // Import the encoding/json package for JSON decoding and buffered encoding.
+	"bytes"         // Import the bytes package for zero-copy whitespace checks on raw request bodies.
+	"encoding/json" // Import the encoding/json package for JSON validation, decoding, and buffered encoding.
 	"errors"        // Import the errors package for error matching and construction.
 	"fmt"           // Import the fmt package for status validation diagnostics.
-	"io"            // Import the io package for EOF checks on trailing JSON tokens.
+	"io"            // Import the io package for reading bounded bodies and EOF checks on trailing JSON tokens.
+	"mime"          // Import the mime package for parsing Content-Type media types.
 	"net/http"      // Import the net/http package for body size limits and HTTP status codes.
 
 	"github.com/thorsphere/tserr" // Import the tserr package for structured error construction.
@@ -20,6 +22,88 @@ import (
 
 // jsonContentType is the HTTP Content-Type header value written on JSON responses.
 const jsonContentType = "application/json"
+
+// ReadJSONBody returns the raw JSON request body of r after verifying that r
+// carries a single Content-Type header with media type application/json,
+// enforcing a positive maxBytes limit via w, rejecting empty or
+// whitespace-only bodies, and validating JSON syntax. On success it returns the
+// raw bytes, a zero status code, and a nil error. On failure it returns nil, an
+// HTTP status code (415 for missing, duplicate, or unsupported Content-Type,
+// 413 when maxBytes is exceeded, 400 for nil, empty, unreadable, or malformed
+// JSON bodies, or 500 when maxBytes is zero or negative), and a structured
+// error.
+func ReadJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, int, error) {
+	// Validate the caller-supplied limit before inspecting or reading the request.
+	if maxBytes <= 0 {
+		// Report the nonpositive limit as a server configuration error.
+		return nil, http.StatusInternalServerError, tserr.Higher(&tserr.HigherArgs{
+			Var:        "maxBytes",
+			Actual:     maxBytes,
+			LowerBound: 1,
+		})
+	}
+	// Reject nil requests or requests carrying a nil body stream.
+	if r == nil || r.Body == nil {
+		// Return 400 Bad Request when no request body is available.
+		return nil, http.StatusBadRequest, tserr.Empty("request body")
+	}
+	// Read all Content-Type header values to detect missing or duplicate headers.
+	contentTypes := r.Header.Values(contentTypeHeader)
+	// Require exactly one Content-Type header to fail closed on ambiguous requests.
+	if len(contentTypes) != 1 {
+		// Reject missing or duplicate Content-Type headers with 415 Unsupported Media Type.
+		return nil, http.StatusUnsupportedMediaType, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+			F:      contentTypeHeader,
+			Detail: "must be application/json",
+		})
+	}
+	// Parse the single Content-Type header to extract its media type without parameters.
+	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
+	// Reject malformed headers and media types other than application/json.
+	if err != nil || mediaType != jsonContentType {
+		// Report the unsupported media type with 415 Unsupported Media Type.
+		return nil, http.StatusUnsupportedMediaType, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+			F:      contentTypeHeader,
+			Detail: "must be application/json",
+		})
+	}
+	// Bound the request body size so oversized payloads are rejected without unbounded buffering.
+	body := http.MaxBytesReader(w, r.Body, maxBytes)
+	// Read the bounded request body into memory.
+	data, err := io.ReadAll(body)
+	// Handle size-limit violations and underlying I/O errors.
+	if err != nil {
+		// Prepare to match an oversized-body error from MaxBytesReader.
+		var maxErr *http.MaxBytesError
+		// Report size-limit violations with 413 Request Entity Too Large.
+		if errors.As(err, &maxErr) {
+			// Report the minimum size known to have exceeded the limit.
+			return nil, http.StatusRequestEntityTooLarge, tserr.TooLarge(&tserr.TooLargeArgs{
+				F:        "request body",
+				Actual:   maxErr.Limit + 1,
+				MaxBytes: maxErr.Limit,
+			})
+		}
+		// Report other read failures as a client request error.
+		return nil, http.StatusBadRequest, tserr.Op(&tserr.OpArgs{
+			Op:  "read request body",
+			Fn:  "ReadJSONBody",
+			Err: err,
+		})
+	}
+	// Reject empty or whitespace-only request bodies without copying the byte slice.
+	if len(bytes.TrimSpace(data)) == 0 {
+		// Return 400 Bad Request when no payload content was supplied.
+		return nil, http.StatusBadRequest, tserr.Empty("request body")
+	}
+	// Validate that the buffered bytes form a single syntactically valid JSON value.
+	if !json.Valid(data) {
+		// Reject malformed JSON or trailing tokens with 400 Bad Request.
+		return nil, http.StatusBadRequest, tserr.InvalidJson(errors.New("invalid JSON syntax"))
+	}
+	// Return the validated raw JSON bytes, zero status, and nil error to indicate success.
+	return data, 0, nil
+}
 
 // DecodeJSON returns the single JSON value of type T decoded from the body of
 // r, enforcing a positive maxBytes limit via w and rejecting unknown struct
