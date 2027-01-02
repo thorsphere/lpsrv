@@ -30,7 +30,10 @@
 //     absolute HTTPS (or explicit loopback HTTP) endpoint URLs without mutating
 //     input. [ParseOrigin] and [ParseServiceOrigin] validate and canonicalize
 //     origins without including raw inputs or parser errors in returned errors.
-//   - Strict JSON codecs and error responses: [DecodeJSON] bounds request body
+//   - Strict JSON codecs and error responses: [ReadJSONBody] requires a single
+//     application/json Content-Type header, bounds request body sizes, rejects
+//     empty or whitespace-only bodies, and validates JSON syntax while returning
+//     raw bytes for pass-through handlers. [DecodeJSON] bounds request body
 //     sizes and rejects unknown struct fields and trailing data. [WriteJSON]
 //     marshals before committing the response status so a marshaling failure
 //     can produce a generic 500. [WriteError] passes through recognized 4xx
