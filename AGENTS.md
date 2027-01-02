@@ -64,10 +64,14 @@ and [README examples](README.md#getting-started).
   SHA-256 digest and compare it with the supplied token's digest using
   `subtle.ConstantTimeCompare`. Do not compare raw tokens: differing slice
   lengths return immediately. Send `WWW-Authenticate: Bearer` on auth `401`s.
-- **JSON decoding:** Use `http.MaxBytesReader` with a positive limit, map a
-  detected `*http.MaxBytesError` to `413` via `tserr.TooLarge`, reject unknown
-  struct fields with `DisallowUnknownFields`, and require `io.EOF` after one
-  value. Do not drain invalid bodies merely to determine their full size.
+- **JSON reading and decoding:** Use `http.MaxBytesReader` with a positive
+  limit and map a detected `*http.MaxBytesError` to `413` via `tserr.TooLarge`.
+  `DecodeJSON` rejects unknown struct fields with `DisallowUnknownFields`,
+  requires `io.EOF` after one value, and does not drain invalid bodies merely to
+  determine their full size. `ReadJSONBody` fails closed on missing, duplicate,
+  malformed, or non-`application/json` `Content-Type` headers (`415`), rejects
+  empty or whitespace-only bodies (`400`), and validates JSON syntax with
+  `json.Valid` (`400`) while returning the verbatim raw bytes.
 - **JSON responses:** Marshal into memory before committing the intended HTTP
   status so encoding failures can still return a sanitized `500`. Preserve the
   body and framing rules for `HEAD`, `204`, `205`, `304`, and successful
